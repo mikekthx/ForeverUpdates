@@ -1,7 +1,7 @@
 /** Discord payload builders (pure; sending lives in src/discord.ts). */
 
 import { UPDATE_MARKER, updateFocus } from "./diff";
-import { cutMarkdown, escapeMarkdown, inlineMarkdown, linkUrl, stripMarkdown } from "./markdown";
+import { cutMarkdown, escapeMarkdown, inlineMarkdown, isRule, linkUrl, stripMarkdown } from "./markdown";
 import { clip, localTimes, splitVideoLine, timeTags } from "./text";
 
 export interface DigestRow {
@@ -116,14 +116,16 @@ function postLines(text: string, title: string): string[] {
   const words = (s: string) => ` ${s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()} `;
   const titleWords = words(title.replace(/ \((?:edited|updated)\)$/, "")); // not the suffix an edit's title gets
   let leading = true;
-  return text.split("\n").map(l => l.trimEnd()).filter(l => {
-    if (!l.trim()) return false;
+  const kept = text.split("\n").map(l => l.trimEnd()).filter(l => {
+    if (!l.trim() || (leading && isRule(l))) return false; // (a rule under a heading dropped here)
     const shown = stripMarkdown(l.replace(/^#{1,3} /, "")).trim();
     const date = /^[A-Z][a-z]+ \d{1,2}, \d{4}$/.test(shown) && title.includes(shown);
     const heading = leading && (/^#{1,3} /.test(l) || !!sectionTitle(l)) && words(shown).trim() !== "" && titleWords.includes(words(shown));
     if (!date && !heading) leading = false;
     return !date && !heading;
   });
+  // A rule a dropped date left next to another rule, or last, goes too.
+  return kept.filter((l, i) => !isRule(l) || (i + 1 < kept.length && !isRule(kept[i + 1])));
 }
 const linkText = (title: string) => escapeMarkdown(clip(title.replace(/[[\]]/g, "").replace(/\s+/g, " ").trim(), 200));
 /** A Discord ID (a snowflake), e.g. a role's; anything else is ignored rather than sent. */
@@ -227,7 +229,7 @@ export function buildDigestMessage(rows: DigestRow[], opts: { extra?: number; th
   const count = rows.length + extra;
   const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
   // Each line without its heading, list or quote prefix, to run together into one paragraph.
-  const bodyOf = (text: string) => text.split("\n").map(l => inlineMarkdown(l.trim())).filter(Boolean).join("\n");
+  const bodyOf = (text: string) => text.split("\n").map(l => inlineMarkdown(l.trim())).filter(l => l && !isRule(l)).join("\n");
   const found = [...groupByThread(rows)].map(([key, posts]) => {
     const r = posts[0];
     const news = r.source === "Blizzard News";

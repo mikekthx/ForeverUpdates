@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { clip, decodeEntities, firstYoutubeLink, htmlToText, localTimes, normalizeText, timeTags, tokenize } from "../src/lib/text.ts";
-import { clipMarkdown, escapeMarkdown, htmlToMarkdown, plainLine, stripMarkdown } from "../src/lib/markdown.ts";
+import { clipMarkdown, cutMarkdown, escapeMarkdown, htmlToMarkdown, plainLine, RULE, stripMarkdown } from "../src/lib/markdown.ts";
 import { balanced as lineBalanced } from "./balanced.mts";
 import { parseNewsListing, extractArticleTitle, titleFromSlug, extractArticleFullText, articleProbe } from "../src/lib/news.ts";
 import { focusEdit, markAddedLines, updateFocus, UPDATE_MARKER } from "../src/lib/diff.ts";
@@ -259,7 +259,7 @@ assert.equal(htmlToMarkdown(`<section class="blog"><p></p>
 	<li><strong>Move and look around:</strong> Move with the left stick.</li>
 	<li><strong>Select a target:</strong> Use the left bumper (LB).</li>
 </ul><h3><span>Switch to Gamepad Controls</span></h3></section>`),
-  "In *World of Warcraft: Forever*, we’ve refined targeting.\n## Get to Know Your Gamepad Experience\nPress **Escape** to open the **Game Menu**, select **Options**.\n" +
+  "In *World of Warcraft: Forever*, we’ve refined targeting.\n────────────\n## Get to Know Your Gamepad Experience\nPress **Escape** to open the **Game Menu**, select **Options**.\n" +
   "> **A little faction pride, right in your hands!**\n> On controllers with supported lighting, the light turns red.\n" +
   "- **Move and look around:** Move with the left stick.\n- **Select a target:** Use the left bumper (LB).\n### Switch to Gamepad Controls");
 assert.equal(htmlToMarkdown(`<p>**not bold** _x_ ~~y~~ ||z|| [fake](https://evil.example) &lt;t:1:R&gt; # no</p><p># not a heading</p><p>1. not a list</p><p>- nor this</p>`),
@@ -275,6 +275,31 @@ assert.equal(htmlToMarkdown(`<p>See <a href="https://news.blizzard.com/x?a=1&amp
 // Redundant nesting, end tags HTML lets you leave out, a backslash in a link's address.
 assert.equal(htmlToMarkdown(`<p><b><strong>x</strong></b> <a href="https://e.com/a\\">safe</a></p>`), "**x** [safe](https://e.com/a%5C)");
 assert.equal(htmlToMarkdown(`<ul><li>a<li>b</ul><p>one<p>two<ol><li>c</ol>`), "- a\n- b\none\ntwo\n1. c");
+// <hr>: a rule line between two letters (news:24315284), only between lines and never twice.
+assert.equal(htmlToMarkdown(`<hr><p>Much love,<br /> Holly</p> <hr class="image-divider" /> <hr> <p>Hey everyone,</p><blockquote><p>q</p><hr><p>r</p></blockquote><hr>`),
+  `Much love,\nHolly\n${RULE}\nHey everyone,\n> q\n> ${RULE}\n> r`);
+{
+  const v1 = htmlToMarkdown(`<p>Much love, Holly</p><p>Hey everyone, Ion here with a long enough line.</p>`);
+  const v2 = htmlToMarkdown(`<p>Much love, Holly</p><hr><p>Hey everyone, Ion here with a long enough line.</p>`);
+  assert.deepEqual(markAddedLines(v1, v2).added, [], "a rule is never new text (stored baselines have none)");
+  assert.equal(stripMarkdown(v2), "Much love, Holly\n\nHey everyone, Ion here with a long enough line.");
+  assert.equal(clipMarkdown(`First line.\n${RULE}\nSecond line that is cut.`, 20), "First line. …", "no rule left at a cut");
+  assert.equal(cutMarkdown(`First line.\n${RULE}\nSecond line that is cut.`, 30, true), "First line. …", "nor at a whole-lines cut");
+  const sqlCut = ("a".repeat(200) + "\n" + RULE + "\nRest").slice(0, 207); // the digest query's substr
+  assert.equal(clipMarkdown(sqlCut, 206), "a".repeat(200) + " …", "nor a rule the query cut short");
+  // (Room left for 2 of its characters, so only isRule drops it.)
+  assert.equal(clipMarkdown(("a".repeat(200) + "\n> " + RULE).slice(0, 209), 208), "a".repeat(200) + " …", "a quoted one too");
+  assert.equal(cutMarkdown(`> First line.\n> ${RULE}\n> Second line that is cut.`, 34, true), "> First line. …", "and a whole quoted one");
+  const long = (hr: string) => htmlToMarkdown(["One hotfix line that is long enough to count here.", "Two hotfix line that is long enough to count here.", "Three hotfix line that is long enough to count here."].map(t => `<p>${t}</p>`).join(hr));
+  assert.equal(await fingerprintNew("T", long("<hr>")), await fingerprintNew("T", long("")), "fingerprints ignore rules");
+  assert.equal(await fingerprintNew("T", `Short.\n${RULE}\nText.`), await fingerprintNew("T", "Short.\nText."), "the short-text fallback too");
+  const d = (buildAlertPayload({ source: "Blizzard News", title: "A Note from Holly", url: "https://e/x", content: `## A Note from Holly\n${RULE}\nHi everyone,`, summary: "" }, {}) as any).embeds[0].description;
+  assert.equal(d, "Hi everyone,", "no rule left first when the title's heading is dropped");
+  const d2 = (buildAlertPayload({ source: "Blizzard News", title: "Hotfixes - November 25, 2026", url: "https://e/x", content: `Fix one.\n${RULE}\n**November 25, 2026**\n${RULE}\nFix two.\n${RULE}\nNovember 25, 2026`, summary: "" }, {}) as any).embeds[0].description;
+  assert.equal(d2, `Fix one.\n\n${RULE}\n\nFix two.`, "nor two in a row, nor last, when dates are dropped");
+  assert.equal(stripMarkdown(`[NEW] > ${RULE}\n> ${RULE}\n## ${RULE}`), `\n\n${RULE}`, "only a rule's own prefixes");
+}
+ok("htmlToMarkdown: <hr> becomes a rule line that compares as no text");
 // Hostile shapes stay linear (the queue consumer has ~10 ms of CPU).
 {
   const t = performance.now();
@@ -361,7 +386,9 @@ for (const html of [`<b><code>x** [fake](https://evil.example) &lt;t:0&gt;</code
     // Gemini: each inner "<a" re-read the rest.
     (len: number) => "<a" + '="<a"'.repeat((len / 6) | 0) + "<>", (len: number) => "<a" + '="<a"'.repeat((len / 12) | 0) + "x".repeat(len / 2) + "<>",
     // Many links to one article, each with its own text (generated: they must differ).
-    (len: number) => Array.from({ length: (len / 40) | 0 }, (_, i) => `<a href="/en-us/article/1/x">segment-${i}</a>`).join("")
+    (len: number) => Array.from({ length: (len / 40) | 0 }, (_, i) => `<a href="/en-us/article/1/x">segment-${i}</a>`).join(""),
+    // Gemini: each <hr> re-read a huge line of "─" to see if it was already a rule.
+    (len: number) => "<p>" + "─".repeat(len / 2) + "</p>" + "<hr>".repeat(len / 8)
   ];
   const all = async (bad: string) => {
     const page = `<html><body><main><article>${"<p>Body text.</p>".repeat(20)}${bad}</article></main></body></html>`;

@@ -84,6 +84,16 @@ const JOIN = new Set("a abbr bdi bdo cite data dfn font mark q small span sub su
 const BLOCK = new Set(("address article aside blockquote dd details div dl dt fieldset figcaption figure footer form " +
   "h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section summary table tbody tfoot thead tr ul").split(" "));
 const VOID = new Set("area base br col embed hr img input link meta source track wbr".split(" "));
+/**
+ * An <hr> (it divides a letter from a second author's, or sections): Discord markdown has no rule,
+ * so it's a line of box-drawing characters. stripMarkdown reads it as no text, so it's never new
+ * text in an edit, nor part of a fingerprint. A shorter run counts too (the digest query's substr can
+ * cut one short), so a line of source text that is only up to 12 "─" reads as a rule too.
+ */
+export const RULE = "─".repeat(12);
+// At most RULE's length: a longer run is source text, and this stays O(1) on a huge line of them.
+const RULE_RE = new RegExp(`^(?:\\[NEW\\] )?(?:> )?─{1,${RULE.length}}$`);
+export const isRule = (line: string) => RULE_RE.test(line);
 
 /**
  * An address safe inside a markdown link's "(…)", also inside other formatting: Discord matches an
@@ -248,6 +258,10 @@ export function htmlToMarkdown(html: string, opts: { dropQuotes?: boolean } = {}
       if (inner >= 0 && stack[inner].name === "p") stack.splice(inner, 1); // its open link or bold goes on
       const li = last(e => e.name === "li");
       if (name === "li" && li >= 0 && li > last(e => !!e.list)) stack.length = li;
+      // Only between lines: none first, none twice in a row (none last: see below).
+      if (name === "hr" && lines.length && !isRule(lines.at(-1)!)) {
+        lines.push((stack.some(e => e.name === "blockquote") ? "> " : "") + RULE);
+      }
     }
     const a = tagAttrs(part);
     const el: El = { name };
@@ -277,6 +291,7 @@ export function htmlToMarkdown(html: string, opts: { dropQuotes?: boolean } = {}
     if (!block && !JOIN.has(name) && !MARK[name] && !el.fmt) add(" ");
   }
   flush();
+  if (lines.length && isRule(lines.at(-1)!)) lines.pop();
   return lines.join("\n");
 }
 
@@ -289,7 +304,7 @@ export function inlineMarkdown(line: string): string {
 
 /** Markdown from htmlToMarkdown (or a cut of it) → the plain text it shows, line for line. */
 export function stripMarkdown(md: string): string {
-  return md.split("\n").map(line => inlineMarkdown(line)
+  return md.split("\n").map(line => isRule(line) ? "" : inlineMarkdown(line)
     .replace(STRIP_RE, (m, esc, url, bare, tick, code) => esc ?? url ?? bare ?? (tick ? code : ""))
   ).join("\n");
 }
@@ -356,10 +371,10 @@ export function cutMarkdown(md: string, max: number, linesFirst = false): string
     const cut = cutPlain(body, room - start - keep.length - 1);
     out = md.slice(0, start) + (cut ? keep + escapeLineStarts(cut) : "");
   }
-  // Headings (one or a stack of them) left with nothing under them go too (line by line from the
-  // end: linear).
+  // Headings (one or a stack of them) and rules left with nothing under them go too (line by line
+  // from the end: linear).
   const lines = out.split("\n");
-  while (lines.length && (!lines.at(-1)!.trim() || /^(?:\[NEW\] )?(?:> )?#{1,3} /.test(lines.at(-1)!))) lines.pop();
+  while (lines.length && (!lines.at(-1)!.trim() || /^(?:\[NEW\] )?(?:> )?#{1,3} /.test(lines.at(-1)!) || isRule(lines.at(-1)!))) lines.pop();
   out = lines.join("\n").trimEnd();
   return out ? out + mark : "…";
 }
