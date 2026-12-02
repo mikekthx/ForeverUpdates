@@ -4,7 +4,7 @@ import { clipMarkdown, cutMarkdown, escapeMarkdown, htmlToMarkdown, plainLine, R
 import { balanced as lineBalanced } from "./balanced.mts";
 import { parseNewsListing, extractArticleTitle, titleFromSlug, extractArticleFullText, articleProbe } from "../src/lib/news.ts";
 import { focusEdit, markAddedLines, updateFocus, UPDATE_MARKER } from "../src/lib/diff.ts";
-import { pickForeverCategories, flattenCategoryList, parseTracker, parseSearch, newsPointerArticleId, postText, isNewsCopyExcerpt } from "../src/lib/forum.ts";
+import { pickForeverCategories, flattenCategoryList, parseTracker, parseSearch, newsPointerArticleId, postText, isNewsCopyExcerpt, titleWithLeadDate } from "../src/lib/forum.ts";
 import { heuristicClassify, sanitizeClassification } from "../src/lib/classify.ts";
 import { parseRoleInput, readOAuthWebhook, roleNoticePayload, welcomePayload, withRole, webhookUrl } from "../src/lib/discord.ts";
 import { htmlEscape, landingPage, managePage, messagePage } from "../src/lib/pages.ts";
@@ -1008,6 +1008,18 @@ assert.equal(newsPointerArticleId(""), null);
 assert.equal(newsPointerArticleId(`<aside class="quote no-group" data-username="Kaivax"><blockquote>${header}<p><a href="https://worldofwarcraft.com/en-us/news/24313105">View Full Article</a></p></blockquote></aside><p>Realms restart tonight at 3 a.m.</p>`), null,
   "a CM reply that quotes the copy is a real post");
 ok("newsPointerArticleId: finds the article behind a forum copy, ignores ordinary posts that link one");
+
+// 2026-12-01: the thread was titled "December 2" when the "**December 1, 2026**" notes went up, then renamed.
+const T = "WoW: Forever Hotfixes - December 2, 2026";
+assert.equal(titleWithLeadDate(T, "\n**December 1, 2026**\n**Classes**\n- x"), "WoW: Forever Hotfixes - December 1, 2026");
+assert.equal(titleWithLeadDate(T, "  ### December 1, 2026\n- x"), "WoW: Forever Hotfixes - December 1, 2026", "a heading");
+assert.equal(titleWithLeadDate(T, "**December 2, 2026**\n- x"), T);
+assert.equal(titleWithLeadDate(T, "**Classes**\n**December 1, 2026**"), T, "only a leading date");
+assert.equal(titleWithLeadDate(T, "**Patch 3, 2026**\n- x"), T, "only a month name");
+assert.equal(titleWithLeadDate(T, ""), T);
+assert.equal(titleWithLeadDate("WoW: Forever Hotfixes", "**December 1, 2026**"), "WoW: Forever Hotfixes", "no date in the title");
+assert.equal(titleWithLeadDate("Hotfixes: November 30, 2026 - December 2, 2026", "**December 1, 2026**"), "Hotfixes: November 30, 2026 - December 2, 2026", "two dates in the title");
+ok("titleWithLeadDate: a title takes the date its text leads with");
 
 // When the post itself can't be fetched, its excerpt still shows a copy: in the tracker the header
 // image link becomes "[<topic title>]", in search results the excerpt starts with the image URL

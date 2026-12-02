@@ -2,7 +2,7 @@
 
 import type { Hit, Region, SourceLabel } from "../types";
 import { decodeEntities, dropQuoteBlocks, firstYoutubeLink, htmlToText } from "./text";
-import { escapeMarkdown, htmlToMarkdown } from "./markdown";
+import { escapeMarkdown, htmlToMarkdown, stripMarkdown } from "./markdown";
 
 export interface DiscourseCategory {
   id: number;
@@ -145,6 +145,21 @@ export function newsPointerArticleId(cooked: string): string | null {
 export function isNewsCopyExcerpt(title: string, excerpt: string): boolean {
   if (/^https?:\/\/\S*\/cms\/blog_header\/\S*\s/i.test(excerpt)) return true;
   return title.trim().length > 0 && excerpt.startsWith(`[${title.trim()}]`);
+}
+
+const DATE_SRC = "\\b(?:January|February|March|April|May|June|July|August|September|October|November|December) \\d{1,2}, \\d{4}\\b";
+const TITLE_DATE_RE = new RegExp(DATE_SRC, "g");
+const LEAD_DATE_RE = new RegExp(`^${DATE_SRC}$`);
+
+/**
+ * A post's title with the date its text leads with ("**December 1, 2026**") in place of the one
+ * date it shows. The hotfix thread is retitled for each day's notes and was once titled a day
+ * ahead (2026-12-01). A title with no date, or several, is kept.
+ */
+export function titleWithLeadDate(title: string, text: string): string {
+  const lead = stripMarkdown(text.split("\n").find(l => l.trim()) ?? "").trim().replace(/^#{1,6}\s+/, "").trim();
+  if (!LEAD_DATE_RE.test(lead) || (title.match(TITLE_DATE_RE) ?? []).length !== 1) return title;
+  return title.replace(TITLE_DATE_RE, () => lead);
 }
 
 export function rawCount(data: any, field = "posts"): number {

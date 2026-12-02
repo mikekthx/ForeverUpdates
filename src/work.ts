@@ -11,7 +11,7 @@
 
 import {
   ALERT_MAX_ATTEMPTS, BODY_MAX, CROSSPOST_WINDOW_DAYS, FORUM_CONTENT_MAX, NEWS_CONTENT_MAX,
-  BASELINE_MAX_FETCHES, NUDGE_AFTER_MIN, REGIONS, WATCH_MIN_NEW_CHARS, WORK_MAX_ATTEMPTS
+  BASELINE_MAX_FETCHES, HOTFIX_TITLE, NUDGE_AFTER_MIN, REGIONS, WATCH_MIN_NEW_CHARS, WORK_MAX_ATTEMPTS
 } from "./config";
 import { bumpCounter } from "./db";
 import { maybeSendDigest } from "./digest";
@@ -21,7 +21,7 @@ import { errMessage, getHtml, getJson } from "./http";
 import { UPDATE_MARKER, focusEdit, markAddedLines } from "./lib/diff";
 import { buildAlertPayload } from "./lib/discord";
 import { fingerprintEdit, fingerprintNew } from "./lib/fingerprint";
-import { isNewsCopyExcerpt, newsPointerArticleId, postText } from "./lib/forum";
+import { titleWithLeadDate, isNewsCopyExcerpt, newsPointerArticleId, postText } from "./lib/forum";
 import { articleProbe, extractArticleFullText, extractArticleTitle } from "./lib/news";
 import { shortHash, splitVideoLine, VIDEO_LINE_RE } from "./lib/text";
 import { clipMarkdown, escapeMarkdown, stripMarkdown } from "./lib/markdown";
@@ -124,7 +124,9 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
     };
   }
   const text = clipMarkdown(page.text, BODY_MAX);
-  const title = page.title ?? doc.title;
+  // News titles follow Blizzard's listing (the poller); a forum thread's is set once, when first seen.
+  const base = page.title ?? doc.title;
+  const title = doc.kind === "post" && HOTFIX_TITLE.test(base) ? titleWithLeadDate(base, text) : base;
   const author = page.author ?? doc.author;
   // A forum copy of a news article is recorded as a duplicate of the article (which the news feed
   // brings in) and not watched; it is never classified, alerted or put in the digest itself. Unless

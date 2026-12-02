@@ -597,6 +597,23 @@ try {
   await db.prepare("UPDATE events SET digest_state = 'sent' WHERE id IN (?, ?)").bind(ownPlain.id, lateCopy.id).run(); // keeps the digest tests' counts
   ok("the same notes from news and forum alert once; a copy of an irrelevant article is triaged itself");
 
+  // 3i. A hotfix reply whose thread is titled a day ahead of its notes (2026-12-01): the title takes
+  //     the notes' date, so the alert shows it once, in the title.
+  const aheadAlerts = alerts().length;
+  const ahead = forumPost({ region: "us", categoryId: 348, title: "WoW: Forever Hotfixes - December 2, 2026", text: ["<b>December 1, 2026</b>", "<b>Classes</b>", "Fixed login queues getting stuck on PvP realms for players after a disconnect."].join("\n"), topicId: 6700, postNumber: 3 });
+  world.usTracker = [...world.usTracker, ahead];
+  await poll(); await settle();
+  const [aheadEv] = await events(`doc_key = 'post:us:${ahead.id}'`);
+  assert.equal(aheadEv.title, "WoW: Forever Hotfixes - December 1, 2026");
+  assert.equal((await doc(`post:us:${ahead.id}`)).title, "WoW: Forever Hotfixes - December 1, 2026");
+  assert.equal(alerts().length, aheadAlerts + 1);
+  const aheadEmbed = alerts().at(-1).embeds[0];
+  assert.equal(aheadEmbed.title, "WoW: Forever Hotfixes - December 1, 2026");
+  assert.equal(aheadEmbed.description.split("\n")[1], "### Classes", "no date line under the TL;DR");
+  await poll(); await settle();
+  assert.equal(alerts().length, aheadAlerts + 1, "no second alert");
+  ok("a hotfix reply under a thread title a day ahead: titled with its notes' date, which isn't repeated above them");
+
   // 4. Article page fails once → retried (not classified from its teaser), then classified in full.
   world.newsHtml += newsCard(5, "Class Tuning Incoming", "Changes arrive next week");
   world.articles["5"] = articlePage(["WoW: Forever class tuning: Paladin Seal of Command damage increased by 10% on November 10."]);
