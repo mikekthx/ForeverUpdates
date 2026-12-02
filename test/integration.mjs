@@ -726,6 +726,24 @@ try {
     assert.deepEqual(await editRow(id3), { state: "sent", owner_state: "sent" });
     assert.equal(notices().length, notices2 + 3, "owner and both subscribers");
 
+    // Two first deliveries for the same due edit (its delayed message and the sweeper's), the second
+    // arriving while the first is editing the owner's channel: one owner Edit message.
+    const id4 = `${alertId}|c4`;
+    await addEdit(id4, ["Now 8 health"]);
+    const ownerNotices = () => world.discord.filter((m, i) => world.discordTo[i] === "1" && m.content?.startsWith("✏️ **Edit:**")).length;
+    const owner0 = ownerNotices();
+    let raced = null;
+    world.onWebhookPost = async hid => {
+      if (hid !== "1") return;
+      world.onWebhookPost = null;
+      raced = await worker.queue("forever-updates-work", [{ id: `m${++msgSeq}`, timestamp: new Date(), body: { t: "edit", id: id4 }, attempts: 1 }]);
+    };
+    queueWork({ t: "edit", id: id4 }); await settle();
+    world.onWebhookPost = null;
+    assert.equal(raced?.outcome, "ok");
+    assert.deepEqual(await editRow(id4), { state: "sent", owner_state: "sent" });
+    assert.equal(ownerNotices(), owner0 + 1, "exactly one owner Edit message");
+
     await db.batch([
       db.prepare("DELETE FROM deliveries WHERE webhook_id IN (?, ?)").bind(sub, gone),
       db.prepare("DELETE FROM broadcasts WHERE id IN (?, ?)").bind(`edit:${id}`, `edit:${id2}`),

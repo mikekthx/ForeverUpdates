@@ -87,10 +87,12 @@ export async function processAlertEdit(env: Env, id: string, attempts: number): 
   } else if (row.state === "pending") {
     // Not due yet, or its notes changed just now: try again then.
     return { retryAfterSec: Math.max(1, Math.ceil((utcMs(row.due_at) - Date.now()) / 1000)) };
-  } else if (row.state !== "sending") {
+  } else if (row.state !== "sending" || attempts < 2) {
+    // A first delivery that lost the claim (e.g. the delayed message and the sweeper's together):
+    // the winner is editing the owner's channel. A stuck row is reclaimed once its lease expires.
     return {};
   }
-  // Claimed now, or an earlier run's owner edit is being retried.
+  // Claimed now, or this message's own owner edit is being retried.
   if (row.owner_state !== "pending") return {};
 
   const owner = ownerRes.results?.[0] as MessageRow | undefined;
