@@ -841,9 +841,40 @@ try {
     assert.ok(latePatches.every(p => p.body.embeds[0].description.includes("Version B text.")), "the last PATCH still says B");
     assert.equal(latePatches.at(-1).body.content, undefined, "the role mention isn't touched");
 
+    // Overlapping edit jobs: while edit B's PATCH is in flight, correction C lands and C's edit job
+    // PATCHes the message. B's request then completes with B's text; it's followed by C again.
+    const nested = body => worker.queue("forever-updates-work", [{ id: `m${++msgSeq}`, timestamp: new Date(), body, attempts: 1 }]);
+    const race = async ({ alertIdR, mid, hook, viaOwner }) => {
+      await db.batch([
+        db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, content, state, relevant, critical, summary, alert_state, created_at)
+          VALUES (?, ?, 'new', 'Blue Post (US)', 'Race', 'https://us.forums.blizzard.com/en/wow/t/t/7003/1', 'Kaivax', 'Version B text.', 'done', 1, 1, 'Race.', 'sent', datetime('now', '-1 hour'))`).bind(alertIdR, alertIdR.split("@")[0]),
+        db.prepare("INSERT INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, ?, ?, ?)").bind(alertIdR, viaOwner ? "" : sub, mid, viaOwner ? "100" : `${sub}00`),
+        ...(viaOwner ? [] : [db.prepare("INSERT INTO broadcasts (id, kind, payload) VALUES (?, 'alert', ?)").bind(alertIdR, alertJson("Version B text."))]),
+        db.prepare("INSERT INTO alert_edits (id, alert_id, notes, due_at) VALUES (?, ?, '[\"B\"]', datetime('now', '-1 minute'))").bind(`${alertIdR}|cB`, alertIdR)
+      ]);
+      world.onWebhookPost = async hid => {
+        if (hid !== hook) return;
+        world.onWebhookPost = null;
+        await db.batch([
+          db.prepare("UPDATE events SET content = 'Version C text.' WHERE id = ?").bind(alertIdR),
+          db.prepare("UPDATE broadcasts SET payload = ? WHERE id = ?").bind(alertJson("Version C text."), alertIdR),
+          db.prepare("INSERT INTO alert_edits (id, alert_id, notes, due_at) VALUES (?, ?, '[\"C\"]', datetime('now', '-1 minute'))").bind(`${alertIdR}|cC`, alertIdR)
+        ]);
+        await nested({ t: "edit", id: `${alertIdR}|cC` });
+        if (!viaOwner) await nested({ t: "fanout", id: `edit:${alertIdR}|cC` });
+      };
+      queueWork({ t: "edit", id: `${alertIdR}|cB` }); await settle();
+      world.onWebhookPost = null;
+      const patches = world.discordEdits.filter(e => e.mid === mid);
+      assert.ok(patches.at(-1).body.embeds[0].description.includes("Version C text."), `${viaOwner ? "owner" : "subscriber"}: the last PATCH says C`);
+      assert.equal(patches.length, 3, "B's, C's, then C's again: one extra PATCH");
+    };
+    await race({ alertIdR: "post:us:edit-race1@new", mid: "5000009", hook: "1", viaOwner: true });
+    await race({ alertIdR: "post:us:edit-race2@new", mid: "5000010", hook: sub, viaOwner: false });
+
     await db.batch([
       db.prepare("DELETE FROM deliveries WHERE webhook_id IN (?, ?)").bind(sub, gone),
-      db.prepare("DELETE FROM broadcasts WHERE id LIKE 'edit:post:us:edit-%' OR id = ?").bind(lateId),
+      db.prepare("DELETE FROM broadcasts WHERE id LIKE 'edit:post:us:edit-%' OR id LIKE 'post:us:edit-%'"),
       db.prepare("DELETE FROM webhooks WHERE id IN (?, ?)").bind(sub, gone),
       db.prepare("DELETE FROM alert_messages WHERE alert_id LIKE 'post:us:edit-%'"),
       db.prepare("DELETE FROM alert_edits WHERE alert_id LIKE 'post:us:edit-%'"),
@@ -1200,6 +1231,58 @@ try {
       assert.deepEqual(JSON.parse((await editsOf(alertId))[0].notes), [`${wrong} → ${right}`, `${spirit} → ${spiritFixed}`], "in order");
       world.heldEdits.splice(0);
       ok("a correction blocked behind an older one is queued by it when it finishes");
+    }
+
+    // (o) A post copied by two dated alerts (Dec 1 and Dec 2 forum replies) that both say the same
+    //     Mage line; Blizzard corrects the Dec 2 one. Only the Dec 2 alert changes.
+    {
+      const mage = ["**Mage**", "- Damage increased by 5%."];
+      const d1 = await seedAlert({ content: ["**December 1, 2026**", ...mage].join("\n"), title: "WoW: Forever Hotfixes - December 1, 2026" });
+      const d2 = await seedAlert({ content: ["**December 2, 2026**", ...mage].join("\n"), title: "WoW: Forever Hotfixes - December 2, 2026" });
+      const key = `post:us:corr-${++seq}`, heldId = `${key}@h`, url = "https://news.blizzard.com/en-us/article/9/x";
+      const changed = l => JSON.stringify([{ line: l, section: "**Mage**", day: "December 2, 2026" }]);
+      const copy = (id, of) => db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, forum_verified, content, state, duplicate_of, created_at)
+        VALUES (?, ?, 'edit', 'Blizzard News', 'Hotfixes', ?, 'Blizzard', 0, 'x', 'duplicate', ?, datetime('now', '-1 hour'))`).bind(id, key, url, of);
+      await db.batch([
+        db.prepare(`INSERT INTO documents (key, kind, region, source, url, title, author, body, status) VALUES (?, 'news', NULL, 'Blizzard News', ?, 'Hotfixes', 'Blizzard', 'x', 'ok')`).bind(key, url),
+        copy(`${key}@a`, d1.alertId), copy(`${key}@b`, d2.alertId),
+        db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, forum_verified, content, state)
+          VALUES (?, ?, 'edit', 'Blizzard News', 'Hotfixes (updated)', ?, 'Blizzard', 0, ?, 'held')`).bind(heldId, key, url, `${MARKER}\n**December 2, 2026**\n**Mage**\n[NEW] - Damage increased by 6%.`),
+        db.prepare("INSERT INTO corrections (event_id, doc_key, added, removed) VALUES (?, ?, ?, ?)")
+          .bind(heldId, key, changed("- Damage increased by 6%."), changed("- Damage increased by 5%."))
+      ]);
+      queueWork({ t: "correct", id: heldId }); await settle();
+      assert.equal((await corr(heldId)).state, "done");
+      assert.ok((await ev(d1.alertId)).content.includes("5%"), "the Dec 1 alert keeps its own line");
+      assert.ok((await ev(d2.alertId)).content.includes("6%"));
+      assert.deepEqual([(await editsOf(d1.alertId)).length, (await editsOf(d2.alertId)).length], [0, 1], "one edit, for Dec 2");
+      world.heldEdits.splice(0);
+      ok("a correction to one day's notes never edits another day's alert of the same line");
+    }
+
+    // (p) Gemini gives no usable answer, but this run's lease was taken meanwhile (it stalled; another
+    //     run finished the correction): it isn't retried.
+    {
+      const alert = await seedAlert();
+      const heldId = await seedHeld(alert);
+      let phase = "stalled";
+      world.correctionJudge = async input => {
+        if (phase === "reclaimed") return defaultCorrectionJudge(input);
+        if (phase === "stalled") {
+          phase = "reclaimed";
+          await db.prepare("UPDATE corrections SET claimed_at = datetime('now', '-4 minutes') WHERE event_id = ?").bind(heldId).run();
+          await worker.queue("forever-updates-work", [{ id: `m${++msgSeq}`, timestamp: new Date(), body: { t: "correct", id: heldId }, attempts: 1 }]);
+          phase = "resumed";
+        }
+        return "garbage";
+      };
+      queueWork({ t: "correct", id: heldId });
+      const stats = await settle({ retries: false });
+      world.correctionJudge = null;
+      assert.equal(stats.retried, 0, "a lost lease: no retry");
+      assert.deepEqual(await corr(heldId), { state: "done", attempts: 0 });
+      world.heldEdits.splice(0);
+      ok("a run that lost its lease while Gemini failed isn't retried");
     }
 
     await db.batch(["documents", "corrections"].map(t => db.prepare(`DELETE FROM ${t} WHERE ${t === "documents" ? "key" : "doc_key"} LIKE 'post:us:corr-%'`))

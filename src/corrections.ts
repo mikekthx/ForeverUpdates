@@ -26,6 +26,7 @@ type Guard = { sql: string; binds: unknown[] };
 const ALWAYS: Guard = { sql: "1", binds: [] };
 const changed = (r: D1Result | undefined) => (r?.meta?.changes ?? 0) > 0;
 /** Alerts corrected per run: each costs 3 binds in the batch's as-read check (D1 allows 100 per statement). */
+// shortcut: a 26th recent alert of the same post (none seen in 48 h) is never corrected; raise only with a split batch check.
 const MAX_ALERTS = 25;
 /** `o` is an older correction of the same document than `c` (rowid breaks a tie). */
 const olderThan = (c: string) => `o.doc_key = ${c}.doc_key AND o.state = 'pending' AND (o.created_at < ${c}.created_at OR (o.created_at = ${c}.created_at AND o.rowid < ${c}.rowid))`;
@@ -45,7 +46,7 @@ export async function processCorrect(env: Env, eventId: string, _attempts: numbe
     db.prepare(
       `SELECT c.*, COALESCE(d.title, e.title) AS doc_title, e.content AS event_content, e.created_at AS event_created, e.state AS event_state,
          EXISTS (SELECT 1 FROM corrections o WHERE ${olderThan("c")}) AS waiting,
-         c.created_at < datetime('now', ?) AS waited
+         c.created_at <= datetime('now', ?) AS waited
        FROM corrections c JOIN events e ON e.id = c.event_id LEFT JOIN documents d ON d.key = c.doc_key
        WHERE c.event_id = ?`
     ).bind(`-${GEMINI_WAIT_MIN} minutes`, eventId)
@@ -139,13 +140,14 @@ export async function processCorrect(env: Env, eventId: string, _attempts: numbe
         .bind(judged.badAnswer ? 1 : 0, eventId, lease)
     ]);
     if (urgent && pending(out[0])) await queueClassify(env, eventId);
-    return { retryAfterSec: judged.retryAfterSec };
+    // A lost lease: another run has it now.
+    return changed(out.at(-1)) ? { retryAfterSec: judged.retryAfterSec } : {};
   }
 
   // 5. Correct each alert whose visible text or title changes (a note alone never edits one).
   const { verdict } = judged;
   const fixes = alerts.flatMap((a, ref) => {
-    const content = applyCorrections(a.content, input, verdict);
+    const content = applyCorrections(a.content, input, verdict, a.title);
     const title = verdict.titleCorrected ? retitle(a.title, row.old_title!, row.new_title!) : a.title;
     if (shownText(content) === shownText(a.content) && title === a.title) return [];
     const said = verdict.alerts.get(ref);

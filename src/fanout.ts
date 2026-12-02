@@ -69,8 +69,9 @@ export async function processFanout(env: Env, id: string): Promise<void> {
          SELECT d.rowid FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id
          WHERE d.broadcast_id = ?2 AND d.state = 'pending'
            AND (d.claimed_at IS NULL OR d.claimed_at < datetime('now', ?3))
-         -- An edit is two requests per channel (edit the alert, post the Edit message).
-         ORDER BY d.created_at LIMIT CASE WHEN (SELECT kind FROM broadcasts WHERE id = ?2) = 'edit' THEN ?4 / 2 ELSE ?4 END)`
+         -- An edit is up to three requests per channel (edit the alert, post the Edit message, and
+         -- edit it again if the alert changed meanwhile).
+         ORDER BY d.created_at LIMIT CASE WHEN (SELECT kind FROM broadcasts WHERE id = ?2) = 'edit' THEN CAST(?4 AS INTEGER) / 3 ELSE ?4 END)`
     ).bind(claim, id, `-${FANOUT_LEASE_MIN} minutes`, FANOUT_PER_MESSAGE),
     db.prepare(
       `SELECT d.webhook_id, d.attempts, w.token, w.role_id, w.guild_id, m.message_id, m.channel_id
@@ -108,6 +109,17 @@ export async function processFanout(env: Env, id: string): Promise<void> {
     return null;
   };
   const outcomes = await Promise.allSettled(rows.map(send));
+  // Another job may have corrected the alert again and PATCHed it while these requests were in
+  // flight: if the stored alert changed since it was read, PATCH the current one once more.
+  if (isEdit && broadcast.alert_payload) {
+    const alertId = (payload as { alertId?: string }).alertId ?? "";
+    const now = (await db.prepare("SELECT payload FROM broadcasts WHERE id = ? AND kind = 'alert'").bind(alertId).first<{ payload: string }>())?.payload;
+    if (now && now !== broadcast.alert_payload) {
+      const again = await Promise.allSettled(rows.map((r, i) => outcomes[i].status === "fulfilled" && r.message_id
+        ? editDiscordMessage(webhookUrl(r.webhook_id, r.token), r.message_id, JSON.parse(now)) : Promise.resolve()));
+      again.forEach((o, i) => { if (o.status === "rejected") console.warn(`Re-edit of ${id} for ${rows[i].webhook_id} failed:`, errMessage(o.reason)); });
+    }
+  }
 
   const stmts: D1PreparedStatement[] = [];
   const sent: string[] = [];

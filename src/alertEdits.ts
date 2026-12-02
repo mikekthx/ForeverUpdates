@@ -18,6 +18,8 @@ interface EventRow { source: string; title: string; url: string; content: string
 interface MessageRow { message_id: string; channel_id: string }
 
 const utcMs = (sqlite: string) => Date.parse(sqlite.replace(" ", "T") + "Z");
+/** The alert as it is now, without a role: `content` is left out, so an edit never touches the role mention. */
+const alertPayload = (e: EventRow) => buildAlertPayload({ ...e, summary: e.summary ?? "" }, { now: new Date(utcMs(e.created_at)) });
 
 /**
  * The edit broadcast and one pending delivery per channel the alert went to, written only while
@@ -67,8 +69,7 @@ export async function processAlertEdit(env: Env, id: string, attempts: number): 
   let row = rowRes.results?.[0] as EditRow | undefined;
   const event = eventRes.results?.[0] as EventRow | undefined;
   if (!row || !event) return {};
-  // No role: `content` is left out, so the edit never touches the alert's role mention.
-  const alert = buildAlertPayload({ ...event, summary: event.summary ?? "" }, { now: new Date(utcMs(event.created_at)) });
+  const alert = alertPayload(event);
 
   // Claim and freeze. The claim requires the notes read above, so the broadcast carries exactly the
   // claimed row's notes; a correction arriving from now on opens a new pending row. A 'sending' row
@@ -101,6 +102,11 @@ export async function processAlertEdit(env: Env, id: string, attempts: number): 
   if (!owner) { await finish("skipped"); return {}; }
   try {
     await editDiscordMessage(env.DISCORD_WEBHOOK_URL, owner.message_id, alert);
+    // Another job may have corrected the alert again and PATCHed it while this request was in
+    // flight: if the alert changed since it was read, PATCH the current one once more.
+    const current = await db.prepare("SELECT source, title, url, content, summary, created_at FROM events WHERE id = ?").bind(row.alert_id).first<EventRow>();
+    const now = current && alertPayload(current);
+    if (now && JSON.stringify(now) !== JSON.stringify(alert)) await editDiscordMessage(env.DISCORD_WEBHOOK_URL, owner.message_id, now);
     const guild = await ownerGuildId(env);
     const link = guild && owner.channel_id ? messageLink(guild, owner.channel_id, owner.message_id) : null;
     await postDiscord(env.DISCORD_WEBHOOK_URL, editNoticePayload(event.title, link, JSON.parse(row.notes)));

@@ -41,9 +41,10 @@ export function sanitizeVerdict(raw: unknown, input: CorrectionInput): Correctio
     usedRemoved.add(from); usedAdded.add(to);
     corrected.push({ from, to });
   }
-  // Rotation isn't deletion: a removed date heading, with a later one added, is an older day's notes
-  // going away. None of that day's lines (nor its heading) is deleted from the alerts.
-  const newestDay = Math.max(...input.added.map(c => titleDateMs(dateHeading(c.line))).filter(Number.isFinite));
+  // Rotation isn't deletion: a removed date heading, with a line added under a later day (a new
+  // heading, or a note under a newer one that stays), is an older day's notes going away. None of
+  // that day's lines (nor its heading) is deleted from the alerts.
+  const newestDay = Math.max(...input.added.map(c => titleDateMs(c.day ?? "")).filter(Number.isFinite));
   const rotatedDays = new Set(input.removed.map(c => dateHeading(c.line)).filter(d => d && titleDateMs(d) < newestDay));
   const deleted = take(r.deleted as unknown[], usedRemoved, input.removed.length).filter(i => !rotatedDays.has(input.removed[i].day));
   const newNotes = take(r.new_notes as unknown[], usedAdded, input.added.length);
@@ -62,22 +63,28 @@ export function sanitizeVerdict(raw: unknown, input: CorrectionInput): Correctio
 /**
  * Stored alert content with the corrected lines replaced and the deleted ones removed (a leading
  * "[NEW] " is kept). Each changes one line: the copy in the changed line's section (tracked with
- * the same header rule as lineChanges), else the first copy of that text.
+ * the same header rule as lineChanges), else the first copy of that text. Never a copy from another
+ * day: each alert line's day is its nearest date heading above, or the alert title's date when the
+ * content has no date heading; a day unknown on either side matches.
  */
-export function applyCorrections(content: string, input: CorrectionInput, v: CorrectionVerdict): string {
+export function applyCorrections(content: string, input: CorrectionInput, v: CorrectionVerdict, alertTitle = ""): string {
   const lines = content.split("\n");
-  let section = "";
-  const at = lines.map(l => {
-    const body = l.startsWith("[NEW] ") ? l.slice(6) : l;
-    const row = { n: normLine(body), section };
+  const bodies = lines.map(l => (l.startsWith("[NEW] ") ? l.slice(6) : l));
+  let section = "", day = bodies.some(b => dateHeading(b)) ? NaN : titleDateMs(alertTitle);
+  const at = bodies.map(body => {
+    const heading = dateHeading(body);
+    if (heading) day = titleDateMs(heading);
+    const row = { n: normLine(body), section, day };
     if (isHeaderLine(body)) section = normLine(body);
     return row;
   });
   const taken = new Set<number>();
   const find = (c: ChangedLine) => {
-    const n = normLine(c.line), s = normLine(c.section);
-    let i = at.findIndex((r, j) => !taken.has(j) && r.n === n && r.section === s);
-    if (i < 0) i = at.findIndex((r, j) => !taken.has(j) && r.n === n);
+    const n = normLine(c.line), s = normLine(c.section), cDay = titleDateMs(c.day ?? "");
+    const free = (r: (typeof at)[number], j: number) =>
+      !taken.has(j) && r.n === n && !(Number.isFinite(r.day) && Number.isFinite(cDay) && r.day !== cDay);
+    let i = at.findIndex((r, j) => free(r, j) && r.section === s);
+    if (i < 0) i = at.findIndex(free);
     if (i >= 0) taken.add(i);
     return i;
   };

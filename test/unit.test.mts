@@ -1404,6 +1404,34 @@ ok("geminiModels: the configured order, each model with its own settings");
   ok("a line repeated in two sections: the changed section's copy is reported, corrected or deleted");
 }
 
+// A correction never crosses into another day's alert; a multi-day post trimming its older day isn't deleting it.
+{
+  const mage = "**Mage**\n- Damage increased by 5%.";
+  const removed = [{ line: "- Damage increased by 5%.", section: "**Mage**", day: "December 2, 2026" }];
+  const input: CorrectionInput = { title: "T", newTitle: null, removed, added: [{ ...removed[0], line: "- Damage increased by 6%." }], alerts: [] };
+  const v = sanitizeVerdict({ corrected: [{ from: 0, to: 0 }], deleted: [], new_notes: [], ignored: [], title_is_correction: false, alerts: [] }, input)!;
+  const fixed = (content: string, title = "") => applyCorrections(content, input, v, title).includes("6%");
+  assert.ok(!fixed(`**December 1, 2026**\n${mage}`), "a Dec 1 alert isn't corrected by a Dec 2 line");
+  assert.ok(fixed(`**December 2, 2026**\n${mage}`));
+  assert.ok(!fixed(mage, "WoW: Forever Hotfixes - December 1, 2026 (updated)"), "no date heading: the alert title's date counts");
+  assert.ok(fixed(mage, "WoW: Forever Hotfixes - December 2, 2026"));
+  assert.ok(fixed(mage), "an unknown day matches");
+  assert.ok(fixed(`Notes\n${mage}`), "no heading, no title date: matches");
+  assert.equal(applyCorrections(`**December 1, 2026**\n${mage}\n**December 2, 2026**\n${mage}`, input, v),
+    `**December 1, 2026**\n${mage}\n**December 2, 2026**\n${mage.replace("5%", "6%")}`, "in a two-day alert, only that day's copy");
+  assert.ok(applyCorrections(`**December 1, 2026**\n${mage}`, { ...input, removed: [{ ...removed[0], day: "" }] }, v).includes("6%"),
+    "a changed line with no day matches any day");
+
+  // G3: the older day trimmed while a note is added under the newer heading that stays.
+  const { added, removed: gone } = lineChanges("**December 2, 2026**\n- New fix.\n**December 1, 2026**\n- Old fix a.\n- Old fix b.",
+    "**December 2, 2026**\n- New fix.\n- Another new fix.");
+  assert.deepEqual(added, [{ line: "- Another new fix.", section: "**December 2, 2026**", day: "December 2, 2026" }]);
+  const trimmed = sanitizeVerdict({ corrected: [], deleted: gone.map((_, i) => i), new_notes: [0], ignored: [], title_is_correction: false, alerts: [] },
+    { ...input, removed: gone, added })!;
+  assert.deepEqual(trimmed.deleted, [], "a note under the newer day still marks the older day as rotated out");
+  ok("a correction never crosses into another day's alert; an older day trimmed beside a newer note isn't deleted");
+}
+
 // retitle only replaces the old title itself (or it plus an edit's suffix).
 {
   assert.equal(retitle("Hotfixes - December 2, 2026", "Hotfix", "Hotfix - December 1, 2026"), "Hotfixes - December 2, 2026", "Hotfix isn't Hotfixes");
