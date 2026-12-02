@@ -1,5 +1,6 @@
 /** Edit detection: which lines of a post/article are new since the last version. */
 
+import { dateHeading } from "./forum";
 import { stripMarkdown } from "./markdown";
 
 /** Lines are compared as the text they show: a change of formatting or link address alone isn't new text. */
@@ -31,23 +32,44 @@ export function markAddedLines(oldText: string, newText: string): { added: strin
   return { added, marked: marked.join("\n") };
 }
 
-export interface ChangedLine { line: string; section: string } // section: nearest header line above it, or ""
+/**
+ * section: the nearest header line above it, or "". day: the nearest line above it that is only a
+ * date ("December 1, 2026"; a date line's own day is itself), or "". Rows stored before `day` lack it.
+ */
+export interface ChangedLine { line: string; section: string; day: string }
 
-/** Lines only in `from` (vs `other`), counting repeats: removing one of two identical lines shows. */
-function onlyIn(from: string, other: string): ChangedLine[] {
-  const have = new Map<string, number>();
-  for (const l of other.split("\n")) { const n = normLine(l); if (n) have.set(n, (have.get(n) ?? 0) + 1); }
-  const out: ChangedLine[] = [];
-  let section = "";
-  for (const raw of from.split("\n")) {
-    const line = raw.trimEnd();
+/** A text's non-empty lines, each with its section and day. */
+function sectioned(text: string): (ChangedLine & { key: string })[] {
+  const out: (ChangedLine & { key: string })[] = [];
+  let section = "", sectionKey = "", day = "";
+  for (const raw of text.split("\n")) {
+    const line = raw.trimEnd(); // a nested list item keeps its indent
     const n = normLine(line);
     if (!n) continue;
-    const left = have.get(n) ?? 0;
-    if (left > 0) have.set(n, left - 1); else out.push({ line, section });
-    if (isHeaderLine(line)) section = line;
+    day = dateHeading(line) || day;
+    out.push({ line, section, day, key: `${sectionKey}\n${n}` });
+    if (isHeaderLine(line)) { section = line; sectionKey = n; }
   }
   return out;
+}
+
+/**
+ * Lines only in `from` (vs `other`), counting repeats: removing one of two identical lines shows.
+ * Matched within the same section first, then by text alone: a fix repeated under two classes is
+ * reported in the section it changed in, and a renamed header doesn't flag every line under it.
+ */
+function onlyIn(from: string, other: string): ChangedLine[] {
+  const have = new Map<string, number>();
+  for (const o of sectioned(other)) have.set(o.key, (have.get(o.key) ?? 0) + 1);
+  const take = (counts: Map<string, number>, k: string) => {
+    const left = counts.get(k) ?? 0;
+    if (left > 0) counts.set(k, left - 1);
+    return left > 0;
+  };
+  const rest = sectioned(from).filter(f => !take(have, f.key));
+  const byText = new Map<string, number>();
+  for (const [k, left] of have) { const n = k.slice(k.indexOf("\n") + 1); byText.set(n, (byText.get(n) ?? 0) + left); }
+  return rest.filter(f => !take(byText, f.key.slice(f.key.indexOf("\n") + 1))).map(({ line, section, day }) => ({ line, section, day }));
 }
 
 /** The lines added to and removed from an article between two versions. */

@@ -211,8 +211,9 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
   // and EU copies at the same moment can't both see "no duplicate yet" (D1 runs a batch as one
   // transaction). The same text from another source (a news edit and a forum reply) counts too. A
   // copy of an event already judged irrelevant is triaged itself: a forum copy is always relevant.
-  // A held change isn't matched: it may turn out to be only corrections. It's matched when it's
-  // released (src/corrections.ts).
+  // A change to an alerted post is matched too, on the fingerprint of all its added lines: notes
+  // another copy already alerted make it a duplicate, never held. Otherwise it's held, and matched
+  // again when released (src/corrections.ts), on the fingerprint of its new notes alone.
   const [insert, , stored] = await db.batch([
     db.prepare(
       `INSERT OR IGNORE INTO events (id, doc_key, kind, source, title, url, author, forum_verified, content,

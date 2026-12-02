@@ -160,9 +160,15 @@ export const titleDateMs = (title: string): number => Date.parse(title.match(TIT
  * ahead (2026-12-01). A title with no date, or several, is kept.
  */
 export function titleWithLeadDate(title: string, text: string): string {
-  const lead = stripMarkdown(text.split("\n").find(l => l.trim()) ?? "").trim().replace(/^#{1,6}\s+/, "").trim();
-  if (!LEAD_DATE_RE.test(lead) || (title.match(TITLE_DATE_RE) ?? []).length !== 1) return title;
+  const lead = dateHeading(text.split("\n").find(l => l.trim()) ?? "");
+  if (!lead || (title.match(TITLE_DATE_RE) ?? []).length !== 1) return title;
   return title.replace(TITLE_DATE_RE, () => lead);
+}
+
+/** The date a line is when it's only a date ("**December 1, 2026**", "### December 1, 2026"); "" otherwise. */
+export function dateHeading(line: string): string {
+  const text = stripMarkdown(line).trim().replace(/^#{1,6}\s+/, "").trim();
+  return LEAD_DATE_RE.test(text) ? text : "";
 }
 
 export function rawCount(data: any, field = "posts"): number {

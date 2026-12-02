@@ -79,11 +79,17 @@ export async function processFanout(env: Env, id: string): Promise<void> {
          AND m.alert_id = (SELECT json_extract(payload, '$.alertId') FROM broadcasts WHERE id = ?2)
        WHERE d.claim = ?1`
     ).bind(claim, id),
-    db.prepare("SELECT kind, payload FROM broadcasts WHERE id = ?").bind(id),
+    // An edit PATCHes the alert as it is now: its broadcast's payload, which corrections keep up to
+    // date, so an older edit's retry can't undo a newer one.
+    db.prepare(
+      `SELECT b.kind, b.payload, a.payload AS alert_payload FROM broadcasts b
+       LEFT JOIN broadcasts a ON b.kind = 'edit' AND a.id = json_extract(b.payload, '$.alertId') AND a.kind = 'alert'
+       WHERE b.id = ?`
+    ).bind(id),
     db.prepare("UPDATE broadcasts SET nudged_at = datetime('now') WHERE id = ?").bind(id)
   ]);
   const rows = (claimedRes.results ?? []) as Claimed[];
-  const broadcast = broadcastRes.results?.[0] as { kind: BroadcastKind; payload: string } | undefined;
+  const broadcast = broadcastRes.results?.[0] as { kind: BroadcastKind; payload: string; alert_payload: string | null } | undefined;
   if (!broadcast) return; // pruned
   if (!rows.length) return;
 
@@ -95,7 +101,8 @@ export async function processFanout(env: Env, id: string): Promise<void> {
     if (!isEdit) return postDiscord(url, withRole(payload, broadcast.kind === "alert" ? r.role_id : null), 0, { wait: broadcast.kind === "alert" });
     if (!r.message_id) return null; // marked failed below
     const edit = payload as { alert: Record<string, unknown>; title: string; notes: string[] };
-    await editDiscordMessage(url, r.message_id, edit.alert);
+    // No role, as the frozen copy: the stored alert has no `content`, so the role mention is untouched.
+    await editDiscordMessage(url, r.message_id, broadcast.alert_payload ? JSON.parse(broadcast.alert_payload) : edit.alert);
     const link = r.guild_id && r.channel_id ? messageLink(r.guild_id, r.channel_id, r.message_id) : null;
     await postDiscord(url, editNoticePayload(edit.title, link, edit.notes), 0);
     return null;

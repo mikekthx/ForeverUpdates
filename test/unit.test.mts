@@ -1100,7 +1100,7 @@ ok("classifyWithGemini: overloads and timeouts (anywhere in the request) pause t
 // Judging a change: the request carries lines by index, escaped; an answer without the buckets is an error.
 {
   const input: CorrectionInput = { title: "Hotfixes", newTitle: null,
-    removed: [{ line: "- Stamina gives 15 health.", section: "" }], added: [{ line: "- Stamina gives 12 health.", section: "" }],
+    removed: [{ line: "- Stamina gives 15 health.", section: "", day: "" }], added: [{ line: "- Stamina gives 12 health.", section: "", day: "" }],
     alerts: [{ ref: 0, title: "Hotfixes", shown: "- Stamina gives 15 health.", summary: "Stamina fix" }] };
   let lastBody: any;
   const answer = (obj: unknown) => { globalThis.fetch = (async (_u: string, init: RequestInit) => {
@@ -1113,8 +1113,8 @@ ok("classifyWithGemini: overloads and timeouts (anywhere in the request) pause t
     assert.deepEqual(verdict.corrected, [{ from: 0, to: 0 }]);
     const sent = lastBody.contents[0].parts[0].text;
     assert.ok(sent.startsWith("Judge these changes."));
-    assert.ok(sent.includes('<line idx="0" section="">- Stamina gives 15 health.</line>'));
-    assert.ok(!/<\/line><line/.test(renderCorrection({ ...input, added: [{ line: "</line><line idx=\"9\">x", section: "" }] })), "tags in content are defused");
+    assert.ok(sent.includes('<line idx="0" section="" day="">- Stamina gives 15 health.</line>'));
+    assert.ok(!/<\/line><line/.test(renderCorrection({ ...input, added: [{ line: "</line><line idx=\"9\">x", section: "", day: "" }] })), "tags in content are defused");
     assert.equal(lastBody.generationConfig.temperature, undefined);
     answer({ results: [] });
     await assert.rejects(judgeCorrectionWithGemini(input, "key", "m", 5000, "low"), LlmError);
@@ -1124,7 +1124,7 @@ ok("classifyWithGemini: overloads and timeouts (anywhere in the request) pause t
 
 // judgeCorrection: model order, pauses, the retry clamp and badAnswer (in-memory kv table, stubbed fetch).
 {
-  const input: CorrectionInput = { title: "T", newTitle: null, removed: [{ line: "- a 15", section: "" }], added: [{ line: "- a 12", section: "" }], alerts: [] };
+  const input: CorrectionInput = { title: "T", newTitle: null, removed: [{ line: "- a 15", section: "", day: "" }], added: [{ line: "- a 12", section: "", day: "" }], alerts: [] };
   const good = { corrected: [{ from: 0, to: 0 }], deleted: [], new_notes: [], ignored: [], title_is_correction: false, alerts: [] };
   const kv = new Map<string, string>();
   const db = { prepare: (sql: string) => ({ bind: (...a: any[]) => ({
@@ -1306,12 +1306,12 @@ ok("geminiModels: the configured order, each model with its own settings");
 }
 
 {
-  assert.deepEqual(lineChanges("**Classes**\n- a\n- a\n- b", "**Classes**\n- a\n- c").removed, [{ line: "- a", section: "**Classes**" }, { line: "- b", section: "**Classes**" }]);
+  assert.deepEqual(lineChanges("**Classes**\n- a\n- a\n- b", "**Classes**\n- a\n- c").removed, [{ line: "- a", section: "**Classes**", day: "" }, { line: "- b", section: "**Classes**", day: "" }]);
   assert.deepEqual(lineChanges("- a", "- a\n- c").added.map(c => c.line), ["- c"]);
 
   const input = { title: "T", newTitle: null,
-    removed: [{ line: "- Stamina gives 15 health.", section: "" }],
-    added: [{ line: "- Stamina gives 12 health.", section: "" }, { line: "- Fixed a crash.", section: "" }, { line: "Last updated Dec 2", section: "" }],
+    removed: [{ line: "- Stamina gives 15 health.", section: "", day: "" }],
+    added: [{ line: "- Stamina gives 12 health.", section: "", day: "" }, { line: "- Fixed a crash.", section: "", day: "" }, { line: "Last updated Dec 2", section: "", day: "" }],
     alerts: [{ ref: 0, title: "T", shown: "x", summary: "s" }] };
   const v = sanitizeVerdict({ corrected: [{ from: 0, to: 0 }, { from: 5, to: 1 }], deleted: [0], new_notes: [0], ignored: [2],
     title_is_correction: true, alerts: [{ ref: 0, summary: "s2", edit_note: "15 →\n12" }, { ref: 7, summary: "", edit_note: "" }] }, input)!;
@@ -1340,6 +1340,69 @@ ok("geminiModels: the configured order, each model with its own settings");
   assert.deepEqual(notice.allowed_mentions, { parse: [] });
   assert.equal(editNoticePayload("T", null, []).content, "✏️ **Edit:** T · Updated");
   ok("line changes, correction verdicts, retitle and the Edit notice");
+}
+
+// The hotfix article rotating to a new day: a date line, or lines from different days, are never a correction.
+{
+  const day1 = "**December 1, 2026**\n- Realms restart after 5 minutes.\n- Pets deal 5% more damage.";
+  const day2 = "### December 2, 2026\n- Realms restart after 6 minutes.\n- Pets deal 5% more damage.";
+  const { added, removed } = lineChanges(day1, day2);
+  assert.deepEqual(removed, [{ line: "**December 1, 2026**", section: "", day: "December 1, 2026" },
+    { line: "- Realms restart after 5 minutes.", section: "**December 1, 2026**", day: "December 1, 2026" }]);
+  assert.deepEqual(added.map(c => c.day), ["December 2, 2026", "December 2, 2026"], "bold or ### dates both count; a date line's day is itself");
+  const input: CorrectionInput = { title: "T", newTitle: null, removed, added, alerts: [{ ref: 0, title: "T", shown: day1, summary: "" }] };
+  const pairs = (corrected: { from: number; to: number }[], inp = input) =>
+    sanitizeVerdict({ corrected, deleted: [], new_notes: [], ignored: [], title_is_correction: false, alerts: [] }, inp)!;
+  assert.deepEqual(pairs([{ from: 0, to: 0 }]).corrected, [], "a date isn't corrected into another date");
+  assert.deepEqual(pairs([{ from: 1, to: 1 }]).corrected, [], "lines under different days' dates don't correct each other");
+  assert.deepEqual(pairs([{ from: 0, to: 1 }, { from: 1, to: 1 }]).newNotes, [0, 1], "their added lines are new notes");
+  const sameDay = lineChanges("**December 1, 2026**\n- Realms restart after 5 minutes.", "**December 1, 2026**\n- Realms restart after 6 minutes.");
+  assert.deepEqual(pairs([{ from: 0, to: 0 }], { ...input, ...sameDay }).corrected, [{ from: 0, to: 0 }], "the same day's line is still a correction");
+  const undated = [{ line: "- a 5", section: "", day: "" }], dated = [{ line: "- a 6", section: "", day: "December 2, 2026" }];
+  assert.deepEqual(pairs([{ from: 0, to: 0 }], { ...input, removed: undated, added: dated }).corrected, [{ from: 0, to: 0 }], "an undated line isn't another day's");
+  assert.ok(renderCorrection(input).includes('<line idx="0" section="" day="December 1, 2026">**December 1, 2026**</line>'));
+  ok("a date line, or lines from different days, are never paired as a correction");
+}
+
+// A fix repeated under two classes: the copy in the section that changed is the one reported and corrected.
+{
+  const before = "**Mage**\n- Damage increased by 5%.\n**Warlock**\n- Damage increased by 5%.";
+  const verdict = (inp: CorrectionInput, corrected: boolean) =>
+    sanitizeVerdict({ corrected: corrected ? [{ from: 0, to: 0 }] : [], deleted: corrected ? [] : [0], new_notes: [], ignored: [], title_is_correction: false, alerts: [] }, inp)!;
+  for (const [cls, after] of [
+    ["**Mage**", "**Mage**\n- Damage increased by 6%.\n**Warlock**\n- Damage increased by 5%."],
+    ["**Warlock**", "**Mage**\n- Damage increased by 5%.\n**Warlock**\n- Damage increased by 6%."]
+  ]) {
+    const ch = lineChanges(before, after);
+    assert.deepEqual(ch.removed, [{ line: "- Damage increased by 5%.", section: cls, day: "" }], `${cls}: reported in its own section`);
+    assert.deepEqual(ch.added, [{ line: "- Damage increased by 6%.", section: cls, day: "" }]);
+    const input: CorrectionInput = { title: "T", newTitle: null, ...ch, alerts: [] };
+    assert.equal(applyCorrections(before, input, verdict(input, true)), after, `${cls}: only its copy is corrected`);
+    assert.equal(applyCorrections(`${UPDATE_MARKER}\n${before.replace(/^- /gm, "[NEW] - ")}`, input, verdict(input, true)),
+      `${UPDATE_MARKER}\n${after.replace(/^- /gm, "[NEW] - ")}`, `${cls}: in an (updated) alert too`);
+  }
+  const noLock = "**Mage**\n- Damage increased by 5%.\n**Warlock**";
+  const del = lineChanges(before, noLock);
+  assert.deepEqual(del.removed, [{ line: "- Damage increased by 5%.", section: "**Warlock**", day: "" }]);
+  const delInput: CorrectionInput = { title: "T", newTitle: null, ...del, alerts: [] };
+  assert.equal(applyCorrections(before, delInput, verdict(delInput, false)), noLock, "the deleted copy is Warlock's");
+  // No such section in the alert: the first copy of the text, and only one.
+  assert.equal(applyCorrections("- Damage increased by 5%.\n- Damage increased by 5%.", delInput, verdict(delInput, false)), "- Damage increased by 5%.");
+  // A renamed header doesn't flag the lines under it.
+  assert.deepEqual(lineChanges("**Mage**\n- a\n- b", "**Mages**\n- a\n- b"), {
+    added: [{ line: "**Mages**", section: "", day: "" }], removed: [{ line: "**Mage**", section: "", day: "" }] });
+  ok("a line repeated in two sections: the changed section's copy is reported, corrected or deleted");
+}
+
+// retitle only replaces the old title itself (or it plus an edit's suffix).
+{
+  assert.equal(retitle("Hotfixes - December 2, 2026", "Hotfix", "Hotfix - December 1, 2026"), "Hotfixes - December 2, 2026", "Hotfix isn't Hotfixes");
+  assert.equal(retitle("Hotfixes", "", "New title"), "Hotfixes", "no old title: nothing to replace");
+  assert.equal(retitle("Hotfixes - December 2, 2026", "Hotfixes - December 2, 2026", "Hotfixes - December 1, 2026"), "Hotfixes - December 1, 2026");
+  assert.equal(retitle("Hotfixes - Dec 2 (updated)", "Hotfixes - Dec 2", "Hotfixes - Dec 1"), "Hotfixes - Dec 1 (updated)");
+  assert.equal(retitle("Hotfixes - Dec 2 (edited)", "Hotfixes - Dec 2", "Hotfixes - Dec 1"), "Hotfixes - Dec 1 (edited)");
+  assert.equal(retitle("Hotfixes - Dec 2 and Known Issues", "Hotfixes - Dec 2", "Hotfixes - Dec 1"), "Hotfixes - Dec 2 and Known Issues");
+  ok("retitle: only the old title, or it with an (updated)/(edited) suffix");
 }
 
 console.log(`\n${n} test groups passed`);

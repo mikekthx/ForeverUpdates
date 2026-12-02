@@ -21,15 +21,17 @@ const utcMs = (sqlite: string) => Date.parse(sqlite.replace(" ", "T") + "Z");
 
 /**
  * The edit broadcast and one pending delivery per channel the alert went to, written only while
- * this run's claim holds (the row is 'sending' with `claimedAt`).
+ * this run's claim holds (the row is 'sending' with `claimedAt`). No broadcast when the alert went
+ * to no other channel. The second statement's `meta.changes` is the number of new deliveries.
  */
 export function editBroadcastStmts(
   db: D1Database, id: string, alertId: string,
   payload: { alertId: string; alert: Record<string, unknown>; title: string; notes: string[] }, claimedAt: string
 ): [D1PreparedStatement, D1PreparedStatement] {
   const guard = { sql: "EXISTS (SELECT 1 FROM alert_edits WHERE id = ? AND state = 'sending' AND claimed_at = ?)", binds: [id, claimedAt] };
+  const channels = "EXISTS (SELECT 1 FROM alert_messages m JOIN webhooks w ON w.id = m.webhook_id WHERE m.alert_id = ?)";
   return [
-    broadcastStmts(db, `edit:${id}`, "edit", payload, guard)[0],
+    broadcastStmts(db, `edit:${id}`, "edit", payload, { sql: `${guard.sql} AND ${channels}`, binds: [...guard.binds, alertId] })[0],
     db.prepare(
       `INSERT OR IGNORE INTO deliveries (broadcast_id, webhook_id)
        SELECT ?, m.webhook_id FROM alert_messages m JOIN webhooks w ON w.id = m.webhook_id WHERE m.alert_id = ? AND (${guard.sql})`
@@ -69,30 +71,28 @@ export async function processAlertEdit(env: Env, id: string, attempts: number): 
   const alert = buildAlertPayload({ ...event, summary: event.summary ?? "" }, { now: new Date(utcMs(event.created_at)) });
 
   // Claim and freeze. The claim requires the notes read above, so the broadcast carries exactly the
-  // claimed row's notes; a correction arriving from now on opens a new pending row.
+  // claimed row's notes; a correction arriving from now on opens a new pending row. A 'sending' row
+  // is claimed again once its owner edit failed (claimed_at cleared) or its lease expired.
   const claimedAt = new Date().toISOString().slice(0, 23).replace("T", " ");
-  const [claim, , , reread] = await db.batch<any>([
+  const [claim, , deliveries, reread] = await db.batch<any>([
     db.prepare(
       `UPDATE alert_edits SET state = 'sending', claimed_at = ?, nudged_at = datetime('now')
        WHERE id = ? AND notes = ?
-         AND ((state = 'pending' AND due_at <= datetime('now')) OR (state = 'sending' AND claimed_at < datetime('now', ?)))`
+         AND ((state = 'pending' AND due_at <= datetime('now'))
+              OR (state = 'sending' AND (claimed_at IS NULL OR claimed_at < datetime('now', ?))))`
     ).bind(claimedAt, id, row.notes, `-${FANOUT_LEASE_MIN} minutes`),
     ...editBroadcastStmts(db, id, row.alert_id, { alertId: row.alert_id, alert, title: event.title, notes: JSON.parse(row.notes) }, claimedAt),
     db.prepare("SELECT * FROM alert_edits WHERE id = ?").bind(id)
   ]);
   row = reread.results?.[0] as EditRow | undefined;
   if (!row) return {};
-  if ((claim.meta?.changes ?? 0) > 0) {
-    await startFanout(env, [`edit:${id}`]);
-  } else if (row.state === "pending") {
-    // Not due yet, or its notes changed just now: try again then.
-    return { retryAfterSec: Math.max(1, Math.ceil((utcMs(row.due_at) - Date.now()) / 1000)) };
-  } else if (row.state !== "sending" || attempts < 2) {
-    // A first delivery that lost the claim (e.g. the delayed message and the sweeper's together):
-    // the winner is editing the owner's channel. A stuck row is reclaimed once its lease expires.
-    return {};
+  if ((claim.meta?.changes ?? 0) === 0) {
+    // Not due yet, or its notes changed just now: try again then. Otherwise another run holds the
+    // claim (the delayed message and the sweeper's together, or a retry racing the sweeper) and edits
+    // the owner's channel; only a claim's holder ever does.
+    return row.state === "pending" ? { retryAfterSec: Math.max(1, Math.ceil((utcMs(row.due_at) - Date.now()) / 1000)) } : {};
   }
-  // Claimed now, or this message's own owner edit is being retried.
+  if ((deliveries.meta?.changes ?? 0) > 0) await startFanout(env, [`edit:${id}`]);
   if (row.owner_state !== "pending") return {};
 
   const owner = ownerRes.results?.[0] as MessageRow | undefined;
@@ -108,14 +108,15 @@ export async function processAlertEdit(env: Env, id: string, attempts: number): 
     return {};
   } catch (err) {
     if (err instanceof DiscordError && err.messageGone) { await finish("skipped"); return {}; }
-    // As processDeliver: nudged_at = now keeps the sweeper away while this retry is pending. A retry
+    // As processDeliver: nudged_at = now keeps the sweeper away while this retry is pending. The
+    // claim is let go, so the retry claims it again (and nobody else can while it's held). A retry
     // repeats the edit (harmless) and the Edit message (at least once).
     const total = row.attempts + 1;
     await db.prepare(
-      `UPDATE alert_edits SET attempts = ?, nudged_at = datetime('now'),
+      `UPDATE alert_edits SET attempts = ?, nudged_at = datetime('now'), claimed_at = NULL,
          owner_state = CASE WHEN ? >= ? THEN 'failed' ELSE owner_state END,
-         state = CASE WHEN ? >= ? THEN 'failed' ELSE state END WHERE id = ?`
-    ).bind(total, total, ALERT_MAX_ATTEMPTS, total, ALERT_MAX_ATTEMPTS, id).run();
+         state = CASE WHEN ? >= ? THEN 'failed' ELSE state END WHERE id = ? AND claimed_at = ?`
+    ).bind(total, total, ALERT_MAX_ATTEMPTS, total, ALERT_MAX_ATTEMPTS, id, claimedAt).run();
     if (total >= ALERT_MAX_ATTEMPTS) { console.error(`Giving up on the owner's edit ${id}:`, errMessage(err)); return {}; }
     const backoff = Math.min(60 * 2 ** (attempts - 1), (NUDGE_AFTER_MIN - 5) * 60);
     const wait = err instanceof DiscordError && err.retryAfterSec ? Math.min(err.retryAfterSec, (NUDGE_AFTER_MIN - 5) * 60) : backoff;

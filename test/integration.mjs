@@ -77,9 +77,11 @@ function defaultCorrectionJudge({ newTitle, removed, added, alerts }) {
   });
   const date = newTitle?.match(/[A-Z][a-z]+ \d{1,2}, \d{4}/)?.[0];
   const first = corrected[0];
+  // As the prompt says: a dated section going away (its date line removed) is rotation, not deletion.
+  const rotated = removed.some(l => /^\W*[A-Z][a-z]+ \d{1,2}, \d{4}\W*$/.test(l));
   return {
     corrected,
-    deleted: removed.map((_, i) => i).filter(i => !corrected.some(c => c.from === i)),
+    deleted: rotated ? [] : removed.map((_, i) => i).filter(i => !corrected.some(c => c.from === i)),
     new_notes: added.map((_, i) => i).filter(i => !usedAdded.has(i)),
     ignored: [],
     title_is_correction: !!date && !!alerts[0]?.shown.includes(date),
@@ -754,7 +756,11 @@ try {
     assert.equal((await settle({ retries: false })).retried, 1, "not due yet: retried later");
     assert.equal((await editRow(id3)).state, "pending");
     parked.splice(0);
+    // Its delayed message comes at due_at; the sweeper backs it up 2 minutes later, so the two don't race.
     await db.prepare("UPDATE alert_edits SET due_at = datetime('now', '-1 minute') WHERE id = ?").bind(id3).run();
+    await poll(); await settle();
+    assert.equal((await editRow(id3)).state, "pending", "not yet the sweeper's");
+    await db.prepare("UPDATE alert_edits SET due_at = datetime('now', '-3 minutes'), nudged_at = NULL WHERE id = ?").bind(id3).run();
     const notices2 = notices().length;
     await poll(); await settle();
     assert.deepEqual(await editRow(id3), { state: "sent", owner_state: "sent" });
@@ -778,13 +784,72 @@ try {
     assert.deepEqual(await editRow(id4), { state: "sent", owner_state: "sent" });
     assert.equal(ownerNotices(), owner0 + 1, "exactly one owner Edit message");
 
+    // A queue retry (attempt 2) arriving while a sweeper run holds the claim and is editing the
+    // owner's channel: only the claim's holder edits it, so one owner Edit message.
+    const id6 = `${alertId}|c6`;
+    await addEdit(id6, ["Now 7 health"]);
+    const owner6 = ownerNotices();
+    let retried6 = null;
+    world.onWebhookPost = async hid => {
+      if (hid !== "1") return;
+      world.onWebhookPost = null;
+      retried6 = await worker.queue("forever-updates-work", [{ id: `m${++msgSeq}`, timestamp: new Date(), body: { t: "edit", id: id6 }, attempts: 2 }]);
+    };
+    queueWork({ t: "edit", id: id6 }); await settle();
+    world.onWebhookPost = null;
+    assert.equal(retried6?.outcome, "ok");
+    assert.deepEqual(await editRow(id6), { state: "sent", owner_state: "sent" });
+    assert.equal(ownerNotices(), owner6 + 1, "a retry racing the sweeper: one owner Edit message");
+
+    // An alert that went to no other channel: no edit broadcast, no fan-out message.
+    const soloId = "post:us:edit-solo@new", id7 = `${soloId}|c7`;
+    await db.batch([
+      db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, content, state, relevant, critical, summary, alert_state, created_at)
+        VALUES (?, 'post:us:edit-solo', 'new', 'Blue Post (US)', 'Solo', 'https://us.forums.blizzard.com/en/wow/t/t/7001/1', 'Kaivax', 'Solo text.', 'done', 1, 1, 'Solo.', 'sent', datetime('now', '-1 hour'))`).bind(soloId),
+      db.prepare("INSERT INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, '', '5000007', '100')").bind(soloId),
+      db.prepare("INSERT INTO alert_edits (id, alert_id, notes, due_at) VALUES (?, ?, '[\"Solo fixed\"]', datetime('now', '-1 minute'))").bind(id7, soloId)
+    ]);
+    queueWork({ t: "edit", id: id7 });
+    assert.equal((await settle()).work, 1, "no fanout message");
+    assert.deepEqual(await editRow(id7), { state: "sent", owner_state: "sent" });
+    assert.equal(await db.prepare("SELECT 1 FROM broadcasts WHERE id = ?").bind(`edit:${id7}`).first(), null, "no edit broadcast");
+
+    // An older edit's channel delivery fails (429) and is retried after a newer edit went out: the
+    // retry PATCHes the alert as it is now (its broadcast's payload), not its own older copy.
+    const lateId = "post:us:edit-late@new", lateMid = "5000008";
+    const alertJson = text => JSON.stringify({ embeds: [{ title: "Late", description: text }], allowed_mentions: { parse: [] } });
+    await db.batch([
+      db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, content, state, relevant, critical, summary, alert_state, created_at)
+        VALUES (?, 'post:us:edit-late', 'new', 'Blue Post (US)', 'Late', 'https://us.forums.blizzard.com/en/wow/t/t/7002/1', 'Kaivax', 'Version A text.', 'done', 1, 1, 'Late.', 'sent', datetime('now', '-1 hour'))`).bind(lateId),
+      db.prepare("INSERT INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, ?, ?, ?)").bind(lateId, sub, lateMid, `${sub}00`),
+      db.prepare("INSERT INTO broadcasts (id, kind, payload) VALUES (?, 'alert', ?)").bind(lateId, alertJson("Version A text."))
+    ]);
+    const editA = `${lateId}|cA`, editB = `${lateId}|cB`;
+    await db.prepare("INSERT INTO alert_edits (id, alert_id, notes, due_at) VALUES (?, ?, '[\"A\"]', datetime('now', '-1 minute'))").bind(editA, lateId).run();
+    world.webhook429[sub] = 1;
+    queueWork({ t: "edit", id: editA }); await settle();
+    assert.equal((await db.prepare("SELECT state FROM deliveries WHERE broadcast_id = ?").bind(`edit:${editA}`).first()).state, "pending", "A's delivery waits for a retry");
+    // Correction B: the alert's text and stored payload now say B; B's edit goes out.
+    await db.batch([
+      db.prepare("UPDATE events SET content = 'Version B text.' WHERE id = ?").bind(lateId),
+      db.prepare("UPDATE broadcasts SET payload = ? WHERE id = ?").bind(alertJson("Version B text."), lateId),
+      db.prepare("INSERT INTO alert_edits (id, alert_id, notes, due_at) VALUES (?, ?, '[\"B\"]', datetime('now', '-1 minute'))").bind(editB, lateId)
+    ]);
+    queueWork({ t: "edit", id: editB }); await settle();
+    await db.prepare("UPDATE deliveries SET claimed_at = datetime('now', '-4 minutes') WHERE broadcast_id = ?").bind(`edit:${editA}`).run();
+    queueWork({ t: "fanout", id: `edit:${editA}` }); await settle();
+    const latePatches = world.discordEdits.filter(e => e.mid === lateMid);
+    assert.equal(latePatches.length, 2, "B's edit, then A's retry");
+    assert.ok(latePatches.every(p => p.body.embeds[0].description.includes("Version B text.")), "the last PATCH still says B");
+    assert.equal(latePatches.at(-1).body.content, undefined, "the role mention isn't touched");
+
     await db.batch([
       db.prepare("DELETE FROM deliveries WHERE webhook_id IN (?, ?)").bind(sub, gone),
-      db.prepare("DELETE FROM broadcasts WHERE id IN (?, ?)").bind(`edit:${id}`, `edit:${id2}`),
+      db.prepare("DELETE FROM broadcasts WHERE id LIKE 'edit:post:us:edit-%' OR id = ?").bind(lateId),
       db.prepare("DELETE FROM webhooks WHERE id IN (?, ?)").bind(sub, gone),
-      db.prepare("DELETE FROM alert_messages WHERE alert_id = ?").bind(alertId),
-      db.prepare("DELETE FROM alert_edits WHERE alert_id = ?").bind(alertId),
-      db.prepare("DELETE FROM events WHERE id = ?").bind(alertId)
+      db.prepare("DELETE FROM alert_messages WHERE alert_id LIKE 'post:us:edit-%'"),
+      db.prepare("DELETE FROM alert_edits WHERE alert_id LIKE 'post:us:edit-%'"),
+      db.prepare("DELETE FROM events WHERE id LIKE 'post:us:edit-%'")
     ]);
     ok("an alert edit updates every channel's message and posts one Edit message each");
   }
@@ -978,8 +1043,8 @@ try {
       ok("a note alone never edits an alert whose text didn't change");
     }
 
-    // (h) Another job changes one of two alerts while Gemini is judging: the other is corrected now,
-    //     the changed one on the retry, from its fresh text. Each gets one note.
+    // (h) Another job changes one of two alerts while Gemini is judging: nothing is written (all or
+    //     nothing); the retry re-reads both and corrects both, the changed one from its fresh text. Each gets one note.
     {
       const alert = await seedAlert(), { key, alertId } = alert, laterId = `${key}@later`;
       await db.batch([
@@ -996,25 +1061,25 @@ try {
       };
       queueWork({ t: "correct", id: heldId });
       assert.equal((await settle({ retries: false })).retried, 1, "retried");
-      // This pass: the unchanged alert is corrected with its note; the changed one gets nothing yet.
-      assert.ok((await ev(alertId)).content.includes("12 health"));
+      // This pass: nothing at all, not even for the alert that didn't change.
+      assert.ok((await ev(alertId)).content.includes("15 health"), "the unchanged alert isn't corrected alone");
       assert.ok((await ev(laterId)).content.includes(`[NEW] ${wrong}`));
-      assert.deepEqual([(await editsOf(alertId)).length, (await editsOf(laterId)).length], [1, 0], "no note or edit for the changed alert");
+      assert.deepEqual([(await editsOf(alertId)).length, (await editsOf(laterId)).length], [0, 0], "no note or edit for either");
       assert.equal((await db.prepare("SELECT summary FROM events WHERE id = ?").bind(laterId).first()).summary, "Changed meanwhile.");
       assert.equal((await ev(heldId)).state, "held", "not closed until every alert is corrected");
       assert.deepEqual(Object.values(await db.prepare("SELECT state, claimed_at FROM corrections WHERE event_id = ?").bind(heldId).first()), ["pending", null]);
-      assert.equal(world.heldEdits.length, 1);
+      assert.equal(world.heldEdits.length, 0);
       await settle(); // the retry
       assert.equal(world.heldEdits.length, 2);
       assert.ok((await ev(alertId)).content.includes("12 health"));
       const later = (await ev(laterId)).content;
       assert.ok(later.includes(`[NEW] ${right}`) && later.includes(other) && !later.includes("15 health"), "applied to the fresh text");
       assert.deepEqual([(await editsOf(alertId)).length, (await editsOf(laterId)).length], [1, 1]);
-      assert.deepEqual(JSON.parse((await editsOf(alertId))[0].notes), [`${wrong} → ${right}`], "no second note");
+      assert.deepEqual(JSON.parse((await editsOf(alertId))[0].notes), [`${wrong} → ${right}`], "one note");
       assert.equal((await corr(heldId)).state, "done");
       assert.equal((await ev(heldId)).state, "done");
       world.heldEdits.splice(0);
-      ok("an alert changed while Gemini judged is corrected on the retry; the other isn't noted twice");
+      ok("an alert changed while Gemini judged: nothing is written; the retry corrects both, each noted once");
     }
 
     // (i) The thread's title is corrected to the date its notes show: the alert's title follows.
@@ -1040,11 +1105,12 @@ try {
       world.geminiMode = "overloaded";
       const alerts0 = alerts().length;
       queueWork({ t: "correct", id: a }); queueWork({ t: "correct", id: b }); await settle({ retries: false });
-      parked.splice(0);
+      const waits = parked.splice(0).filter(p => p.body.id === b);
       assert.equal((await ev(b)).state, "held", "B waits for Gemini first");
+      assert.equal(waits.length, 1, "B's urgent line is retried once its wait is over");
       await db.prepare("UPDATE corrections SET created_at = datetime('now', '-11 minutes') WHERE event_id = ?").bind(b).run();
       queueWork({ t: "correct", id: b }); await settle({ retries: false });
-      assert.deepEqual(parked.splice(0).map(p => p.body), [{ t: "correct", id: b }], "B's correction still waits for A");
+      assert.equal(parked.length, 0, "B's correction isn't retried: A queues it when done");
       const held = await ev(b);
       assert.equal(newLines(held.content).length, 2, "every added line stays marked");
       assert.equal(held.alert_state, "sent");
@@ -1092,6 +1158,50 @@ try {
       assert.equal(a.summary, "Stamina gives 15 health.");
       world.heldEdits.splice(0);
       ok("an alert Gemini's answer leaves out is still corrected and keeps its TL;DR");
+    }
+
+    // (m) A run stalls on Gemini past its lease; another run reclaims the correction and finishes it.
+    //     The stalled run's last bad answer then writes nothing: the correction stays done.
+    {
+      const alert = await seedAlert();
+      const heldId = await seedHeld(alert);
+      await db.prepare("UPDATE corrections SET attempts = ? WHERE event_id = ?").bind(2, heldId).run(); // its next bad answer gives up
+      let phase = "stalled";
+      world.correctionJudge = async input => {
+        if (phase === "reclaimed") return defaultCorrectionJudge(input);
+        if (phase === "stalled") {
+          phase = "reclaimed";
+          await db.prepare("UPDATE corrections SET claimed_at = datetime('now', '-4 minutes') WHERE event_id = ?").bind(heldId).run();
+          const r = await worker.queue("forever-updates-work", [{ id: `m${++msgSeq}`, timestamp: new Date(), body: { t: "correct", id: heldId }, attempts: 1 }]);
+          assert.equal(r.outcome, "ok");
+          phase = "resumed";
+        }
+        return "garbage";
+      };
+      queueWork({ t: "correct", id: heldId }); await settle();
+      world.correctionJudge = null;
+      assert.deepEqual(await corr(heldId), { state: "done", attempts: 2 }, "the stalled run doesn't expire it");
+      assert.ok((await ev(alert.alertId)).content.includes("12 health"));
+      assert.equal((await editsOf(alert.alertId)).length, 1);
+      world.heldEdits.splice(0);
+      ok("a run that stalls past its lease writes nothing once another run has finished the correction");
+    }
+
+    // (n) B is blocked behind A (created in the same second: the older row goes first). B isn't
+    //     retried; A queues it when done, without waiting for the sweeper.
+    {
+      const spirit = "- Spirit gives 3 mana.", spiritFixed = "- Spirit gives 2 mana.";
+      const alert = await seedAlert({ content: [DATE, wrong, spirit, other].join("\n") }), { alertId } = alert;
+      const a = await seedHeld(alert);
+      const b = await seedHeld(alert, { removed: [spirit], added: [spiritFixed] });
+      await db.prepare("UPDATE corrections SET created_at = datetime('now', '-1 minute') WHERE event_id IN (?, ?)").bind(a, b).run();
+      queueWork({ t: "correct", id: b }); queueWork({ t: "correct", id: a });
+      const stats = await settle({ retries: false });
+      assert.equal(stats.retried, 0, "blocked: acknowledged, not retried");
+      assert.deepEqual([(await corr(a)).state, (await corr(b)).state], ["done", "done"], "B ran once A was done");
+      assert.deepEqual(JSON.parse((await editsOf(alertId))[0].notes), [`${wrong} → ${right}`, `${spirit} → ${spiritFixed}`], "in order");
+      world.heldEdits.splice(0);
+      ok("a correction blocked behind an older one is queued by it when it finishes");
     }
 
     await db.batch(["documents", "corrections"].map(t => db.prepare(`DELETE FROM ${t} WHERE ${t === "documents" ? "key" : "doc_key"} LIKE 'post:us:corr-%'`))
@@ -1295,8 +1405,9 @@ try {
         assert.equal((await change()).state, "duplicate", "the article's change is the reply's duplicate");
         assert.equal((await corrOf(art)).length, 0);
       } else {
-        // Gemini finds no correction in it: the old day's lines are left alone, the new ones are new notes.
-        world.correctionJudge = input => ({ corrected: [], deleted: [], new_notes: input.added.map((_, i) => i), ignored: [], title_is_correction: false, alerts: [] });
+        // The default judge pairs "**December 1, 2026**" with "**December 2, 2026**" (equal but for
+        // digits): another day's date is never a correction, so yesterday's alert is left alone.
+        const yesterday = await events(`doc_key = '${art}' AND kind = 'new'`);
         await rotate(); await settle({ maxRounds: 1 }); // fetched and held; its correct job is kept back
         const drained = await (await fakes.fetch("http://fakes/drain")).json();
         const correct = drained.work.filter(m => m.body.t === "correct");
@@ -1304,13 +1415,71 @@ try {
         assert.deepEqual([(await change()).state, correct.length], ["held", 1]);
         await fresh(reply);
         assert.equal(alerts().length, alerts0 + 1, "the reply alerts while the article's change is held");
+        const gem0 = world.geminiCalls.length;
         injected.push(...correct); await settle();
-        world.correctionJudge = null;
+        assert.ok(world.geminiCalls.slice(gem0).some(p => p.startsWith("Judge these changes.") && p.includes('day="December 2, 2026"')), "Gemini was asked, with each line's day");
+        assert.deepEqual((await events(`doc_key = '${art}' AND kind = 'new'`)).map(e => [e.title, e.content]), yesterday.map(e => [e.title, e.content]), "yesterday's alert is unchanged");
+        assert.equal(await db.prepare("SELECT 1 FROM alert_edits WHERE alert_id = ?").bind(yesterday[0].id).first(), null, "no edit");
         const released = await change();
         assert.deepEqual([released.state, released.duplicate_of], ["duplicate", (await events(`doc_key = '${replyKey}'`))[0].id], "released as the reply's duplicate");
       }
       assert.equal(alerts().length, alerts0 + 1, `${order}: one alert`);
       ok(`the day's hotfix notes in a forum reply and the rotated news article alert once (${order})`);
+    }
+
+    // (i) The article adds the day's 3 notes and corrects a number; the forum reply has only the 3
+    //     notes. The released change is matched on its new notes alone: one alert, either order.
+    for (const [id, order] of [[43, "forum first"], [44, "article first"]]) {
+      const T = "WoW: Forever Hotfixes - December 2, 2026";
+      const tag = id === 43 ? "Outland" : "Pandaria";
+      const opening = `Fixed ${tag} realms going offline after a long login queue for some players.`;
+      const pets = `${tag} pets now deal 5% more damage.`, petsFixed = `${tag} pets now deal 6% more damage.`;
+      const notes = [`Fixed WoW: Forever ${tag} realms going offline again during the evening login queue.`,
+        `Fixed a bug in WoW: Forever where ${tag} quest givers did not appear for some players.`,
+        `Fixed an issue in WoW: Forever where ${tag} mail arrived without its attached items.`];
+      world.articles[id] = articlePage(["<b>December 2, 2026</b>", opening, pets]);
+      world.newsHtml += newsCard(id, T, "Hotfixes");
+      await poll(); await settle();
+      const art = `news:${id}`;
+      assert.ok(await alertOf(art), "the article alerted");
+      const alerts0 = alerts().length;
+      const reply = forumPost({ region: "us", categoryId: 348, title: T, topicId: 7800 + id, postNumber: 14, text: notes.join("\n") });
+      keys.push(art, `post:us:${reply.id}`);
+      const update = async () => {
+        world.articles[id] = articlePage(["<b>December 2, 2026</b>", opening, petsFixed, ...notes]);
+        await checkedAgo(art, 16);
+        await poll(); await settle();
+      };
+      if (order === "forum first") { await fresh(reply); await update(); }
+      else { await update(); await fresh(reply); }
+      const change = (await events(`doc_key = '${art}' AND kind = 'edit'`))[0];
+      assert.equal((await corrOf(art))[0]?.state, "done", "the article's change was judged");
+      assert.ok(order === "forum first" ? change.state === "duplicate" : (await events(`doc_key = 'post:us:${reply.id}'`))[0].state === "duplicate");
+      assert.equal(alerts().length, alerts0 + 1, `${order}: one alert`);
+      world.heldEdits.splice(0);
+      ok(`new notes beside a correction match a forum copy of just those notes: one alert (${order})`);
+    }
+
+    // (j) A news article's title corrected ("December 2" → "December 1", as its notes say). The poller
+    //     stores the new title first; Gemini is still asked with the old one, and the alert's title follows.
+    {
+      const id = 45, T2 = "WoW: Forever Hotfixes - December 2, 2026", T1 = "WoW: Forever Hotfixes - December 1, 2026";
+      world.articles[id] = articlePage(["<b>December 1, 2026</b>", "Fixed Hyjal realms going offline after a long login queue for some players.",
+        "Fixed a bug where Hyjal flight paths skipped their final stop for all players.", "Fixed an issue where Hyjal vendors sold reagents at the wrong price today."]);
+      world.newsHtml += newsCard(id, T2, "Hotfixes");
+      await poll(); await settle();
+      const art = `news:${id}`; keys.push(art);
+      const before = await alertOf(art);
+      assert.equal(before.title, T2);
+      world.newsHtml = world.newsHtml.replace(newsCard(id, T2, "Hotfixes"), newsCard(id, T1, "Hotfixes"));
+      const gem0 = world.geminiCalls.length;
+      await poll(); await settle();
+      const asked = world.geminiCalls.slice(gem0).find(p => p.startsWith("Judge these changes."));
+      assert.deepEqual(asked?.split("\n").slice(1, 3), [`<title>${T2}</title>`, `<new_title>${T1}</new_title>`], "asked with the title as it was");
+      assert.equal((await alertOf(art)).title, T1);
+      await sendDue();
+      assert.equal(world.discordEdits.filter(e => e.mid === before.message_id).at(-1)?.body.embeds[0].title, T1);
+      ok("a news article's corrected title: Gemini sees the old and new titles, and the alert's title is edited");
     }
 
     // Keeps the digest tests' counts.
@@ -1448,7 +1617,12 @@ try {
   await poll(); await settle();
   assert.equal((await doc("news:2")).url, "https://news.blizzard.com/en-us/article/2/hotfixes-renamed");
   assert.equal((await events("doc_key = 'news:2'")).length, before5d, "a rename alone is no new event");
-  ok("a renamed news article: its stored URL follows the listing");
+  // An article without an alert to edit remembers its new listing title too (nothing is held for it).
+  world.newsHtml = world.newsHtml.replace(newsCard(32, "Hotfixes: November 11, 2026", "Hotfixes"), newsCard(32, "Hotfixes: November 12, 2026", "Hotfixes"));
+  await poll(); await settle();
+  assert.equal((await doc("news:32")).listing_title, "Hotfixes: November 12, 2026");
+  assert.equal((await events("doc_key = 'news:32' AND id LIKE '%@title:%'")).length, 0);
+  ok("a renamed news article: its stored URL and listing title follow the listing");
 
   // 6. Both Gemini models out of daily quota → Workers AI takes over, and both are paused (not called again).
   world.geminiMode = "daily";

@@ -162,9 +162,10 @@ async function heldTitleChanges(db: D1Database, changed: Hit[], existing: Map<st
   const eligible = new Set((results ?? []).map(r => r.doc_key));
   const stmts: D1PreparedStatement[] = [];
   const corrections: { at: number; id: string }[] = [];
-  for (const h of changed.filter(h => eligible.has(h.key))) {
+  for (const h of changed) {
     const e = existing.get(h.key)!;
     stmts.push(db.prepare("UPDATE documents SET listing_title = ? WHERE key = ?").bind(h.title, h.key));
+    if (!eligible.has(h.key)) continue;
     // Not when the stored title already says it (titleWithLeadDate took the date from the post's
     // notes), nor when it moves to a later day: the hotfix thread is renamed for each day's notes.
     if (e.listing_title == null || h.title === e.title || titleDateMs(h.title) > titleDateMs(e.title)) continue;
@@ -245,7 +246,8 @@ async function collectNudges(db: D1Database): Promise<{ work: WorkMessage[]; cla
     staleBroadcastsStmt(db, NUDGE_PER_RUN),
     db.prepare(
       `SELECT id FROM alert_edits
-       WHERE ((state = 'pending' AND due_at <= datetime('now'))
+       -- A pending edit's own delayed message comes at due_at: the sweeper only backs it up, later.
+       WHERE ((state = 'pending' AND due_at <= datetime('now', '-2 minutes'))
               OR (state = 'sending' AND claimed_at < datetime('now', '-${FANOUT_LEASE_MIN} minutes'))
               OR (owner_state = 'pending' AND state = 'sending'))
          AND (nudged_at IS NULL OR nudged_at < ${stale})
