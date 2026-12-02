@@ -80,5 +80,7 @@ export function remarkNewNotes(marked: string, newNoteLines: string[]): string {
 
 /** An alert's title with a corrected source title in place of the old one (keeps a suffix like " (updated)"). */
 export function retitle(alertTitle: string, oldTitle: string, newTitle: string): string {
+  // Already retitled (by another copy's correction): a new title that starts with the old one would grow again.
+  if (newTitle.startsWith(oldTitle) && alertTitle.startsWith(newTitle)) return alertTitle;
   return alertTitle.startsWith(oldTitle) ? newTitle + alertTitle.slice(oldTitle.length) : alertTitle;
 }

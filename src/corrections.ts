@@ -5,13 +5,12 @@
  * marked [NEW] alone, as an "(updated)" item. One document's changes run oldest first.
  */
 
-import { CORRECTION_MAX_BAD_ANSWERS, EDIT_BATCH_MIN, FANOUT_LEASE_MIN, GEMINI_WAIT_MIN, WATCH_MIN_NEW_CHARS } from "./config";
+import { CORRECTION_MAX_BAD_ANSWERS, CROSSPOST_WINDOW_DAYS, EDIT_BATCH_MIN, FANOUT_LEASE_MIN, GEMINI_WAIT_MIN, WATCH_MIN_NEW_CHARS } from "./config";
 import { RECENT_ALERT } from "./db";
 import { errMessage } from "./http";
 import { type CorrectionInput, applyCorrections, remarkNewNotes, retitle, shownText } from "./lib/corrections";
 import type { ChangedLine } from "./lib/diff";
 import { buildAlertPayload } from "./lib/discord";
-import { fingerprintEdit } from "./lib/fingerprint";
 import { stripMarkdown } from "./lib/markdown";
 import { judgeCorrection } from "./llm/chain";
 import type { Env } from "./types";
@@ -50,17 +49,24 @@ export async function processCorrect(env: Env, eventId: string, _attempts: numbe
   const close = (guard: Guard = ALWAYS) => db.prepare(
     `UPDATE events SET state = 'done', classified_by = 'correction' WHERE id = ? AND state = 'held' AND (${guard.sql})`
   ).bind(eventId, ...guard.binds);
-  const release = (content: string | null = null, fingerprint: string | null = null, guard: Guard = ALWAYS) => db.prepare(
-    `UPDATE events SET state = 'pending', content = COALESCE(?, content), fingerprint = COALESCE(?, fingerprint), nudged_at = datetime('now')
-     WHERE id = ? AND state = 'held' AND (${guard.sql})`
-  ).bind(content, fingerprint, eventId, ...guard.binds);
+  // Released, it's matched against crossposts as a new event is (src/work.ts), on the fingerprint of
+  // its added lines: the same notes already alerted or waiting from another copy make it a duplicate.
+  const dup = `(SELECT d.id FROM events d WHERE d.fingerprint = events.fingerprint AND d.doc_key != events.doc_key
+       AND d.created_at > datetime('now', '-${CROSSPOST_WINDOW_DAYS} days') AND (d.state = 'pending' OR (d.state = 'done' AND d.relevant = 1))
+       ORDER BY d.created_at, d.id LIMIT 1)`;
+  const release = (content: string | null = null, guard: Guard = ALWAYS) => db.prepare(
+    `UPDATE events SET duplicate_of = ${dup}, state = CASE WHEN ${dup} IS NULL THEN 'pending' ELSE 'duplicate' END,
+       content = COALESCE(?, content), nudged_at = datetime('now')
+     WHERE id = ? AND state = 'held' AND (${guard.sql}) RETURNING state`
+  ).bind(content, eventId, ...guard.binds);
+  const pending = (r: D1Result | undefined) => (r?.results?.[0] as { state?: string } | undefined)?.state === "pending";
   const expire = db.prepare("UPDATE corrections SET state = 'expired', claimed_at = NULL WHERE event_id = ?").bind(eventId);
   // An urgent-looking added line is never lost or held for long: without a verdict the event goes
   // out with every added line marked, as before corrections existed.
   const urgent = !!row && (JSON.parse(row.added) as ChangedLine[]).some(c => stripMarkdown(c.line).length >= WATCH_MIN_NEW_CHARS);
   const releaseOrClose = async (...also: D1PreparedStatement[]) => {
     const out = await db.batch([...also, urgent ? release() : close()]);
-    if (urgent && changed(out.at(-1))) await queueClassify(env, eventId);
+    if (urgent && pending(out.at(-1))) await queueClassify(env, eventId);
   };
 
   if (!changed(claim) || !row) {
@@ -98,7 +104,7 @@ export async function processCorrect(env: Env, eventId: string, _attempts: numbe
         .bind(judged.badAnswer ? 1 : 0, eventId),
       ...(urgent ? [release()] : [])
     ]);
-    if (changed(out[1])) await queueClassify(env, eventId);
+    if (pending(out[1])) await queueClassify(env, eventId);
     return { retryAfterSec: judged.retryAfterSec };
   }
 
@@ -109,7 +115,7 @@ export async function processCorrect(env: Env, eventId: string, _attempts: numbe
     const title = verdict.titleCorrected ? retitle(a.title, row.old_title!, row.new_title!) : a.title;
     if (shownText(content) === shownText(a.content) && title === a.title) return [];
     const said = verdict.alerts.get(ref);
-    return [{ a, content, title, summary: said?.summary ?? "", note: said?.note ?? "" }];
+    return [{ a, content, title, summary: said ? said.summary : (a.summary ?? ""), note: said?.note ?? "" }];
   });
   // One batch, so a lost run can't leave an alert corrected without its edit. Each alert's note (into
   // its open edit, or a new one due in EDIT_BATCH_MIN) and stored broadcast (payload only: no new
@@ -148,7 +154,7 @@ export async function processCorrect(env: Env, eventId: string, _attempts: numbe
   const newNotes = verdict.newNotes.map(i => input.added[i].line);
   const releasedAt = newNotes.length ? stmts.length : -1;
   stmts.push(newNotes.length
-    ? release(remarkNewNotes(row.event_content, newNotes), await fingerprintEdit(row.doc_title, newNotes), allApplied)
+    ? release(remarkNewNotes(row.event_content, newNotes), allApplied)
     : close(allApplied));
   stmts.push(db.prepare(
     `UPDATE corrections SET state = CASE WHEN ${allApplied.sql} THEN 'done' ELSE state END, claimed_at = NULL
@@ -163,7 +169,7 @@ export async function processCorrect(env: Env, eventId: string, _attempts: numbe
     try { await env.WORK.send({ t: "edit", id }, { delaySeconds: EDIT_BATCH_MIN * 60 }); }
     catch (err) { console.warn(`Edit enqueue failed for ${id}; sweeper will retry:`, errMessage(err)); }
   }
-  if (releasedAt >= 0 && changed(out[releasedAt])) await queueClassify(env, eventId);
+  if (releasedAt >= 0 && pending(out[releasedAt])) await queueClassify(env, eventId);
   return alertUpdates.every(i => changed(out[i])) ? {} : { retryAfterSec: 30 };
 }
 

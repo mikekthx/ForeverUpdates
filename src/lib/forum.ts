@@ -151,6 +151,9 @@ const DATE_SRC = "\\b(?:January|February|March|April|May|June|July|August|Septem
 const TITLE_DATE_RE = new RegExp(DATE_SRC, "g");
 const LEAD_DATE_RE = new RegExp(`^${DATE_SRC}$`);
 
+/** The first "Month D, YYYY" date in a title, as a time; NaN if it has none. */
+export const titleDateMs = (title: string): number => Date.parse(title.match(TITLE_DATE_RE)?.[0] ?? "");
+
 /**
  * A post's title with the date its text leads with ("**December 1, 2026**") in place of the one
  * date it shows. The hotfix thread is retitled for each day's notes and was once titled a day

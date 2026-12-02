@@ -1080,6 +1080,20 @@ try {
       ok("a change with an urgent line and no alert left to correct is released and alerts");
     }
 
+    // (l) Gemini's answer leaves an alert out of its "alerts" list: the corrected alert keeps its TL;DR.
+    {
+      const alert = await seedAlert();
+      const heldId = await seedHeld(alert);
+      world.correctionJudge = input => ({ ...defaultCorrectionJudge(input), alerts: [] });
+      queueWork({ t: "correct", id: heldId }); await settle();
+      world.correctionJudge = null;
+      const a = await ev(alert.alertId);
+      assert.ok(a.content.includes("12 health"));
+      assert.equal(a.summary, "Stamina gives 15 health.");
+      world.heldEdits.splice(0);
+      ok("an alert Gemini's answer leaves out is still corrected and keeps its TL;DR");
+    }
+
     await db.batch(["documents", "corrections"].map(t => db.prepare(`DELETE FROM ${t} WHERE ${t === "documents" ? "key" : "doc_key"} LIKE 'post:us:corr-%'`))
       .concat(["alert_messages", "alert_edits"].map(t => db.prepare(`DELETE FROM ${t} WHERE alert_id LIKE 'post:us:corr-%'`)),
         db.prepare("DELETE FROM events WHERE doc_key LIKE 'post:us:corr-%'")));
@@ -1153,12 +1167,12 @@ try {
     const owner0 = ownerNotices();
     await poll(); await settle();
     const crossEdits = await events(`doc_key IN ('${usKey}', '${euKey}') AND kind = 'edit'`);
-    assert.deepEqual(crossEdits.map(e => e.state).sort(), ["done", "duplicate"], "the second copy is a duplicate of the held change");
-    assert.equal((await corrOf(usKey)).length + (await corrOf(euKey)).length, 1, "one correction");
+    assert.deepEqual(crossEdits.map(e => [e.state, e.classified_by]), [["done", "correction"], ["done", "correction"]], "each copy's change is judged");
+    assert.equal((await corrOf(usKey)).length + (await corrOf(euKey)).length, 2, "the second finds the alert already corrected");
     await sendDue();
     assert.equal(ownerNotices(), owner0 + 1, "one Edit message");
     assert.equal(world.discordEdits.filter(e => e.mid === usMid).length, 1);
-    ok("the same correction in the US and EU copies: one correction, one Edit message");
+    ok("the same correction in the US and EU copies: one Edit message");
 
     // (c) The thread is renamed "December 3" while its Dec 1 alert is 20 hours old: no edit.
     const ren = forumPost({ region: "us", categoryId: 348, title: DEC2, topicId: 7302, postNumber: 9,
@@ -1168,20 +1182,28 @@ try {
     assert.deepEqual([renAlert.title, (await doc(renKey)).listing_title], [DEC1, DEC2]);
     await db.prepare("UPDATE alert_messages SET created_at = datetime('now', '-20 hours') WHERE alert_id = ?").bind(renAlert.id).run();
     ren.title = DEC3;
-    const editsC = world.discordEdits.length, noticesC = notices().length;
+    const editsC = world.discordEdits.length, noticesC = notices().length, gemC = world.geminiCalls.length;
+    await poll(); await settle();
+    assert.equal((await events(`doc_key = '${renKey}' AND id LIKE '%@title:%'`)).length, 0, "a rename to a later day isn't held");
+    assert.equal((await corrOf(renKey)).length, 0);
+    assert.equal(world.geminiCalls.length, gemC, "no Gemini call");
+    assert.equal((await doc(renKey)).listing_title, DEC3);
+    assert.equal((await doc(renKey)).title, DEC1);
+    assert.equal((await alertOf(renKey)).title, DEC1);
+    // Renamed again, without a date: held and judged; not a correction, so nothing is edited.
+    const noDate = "WoW: Forever Hotfixes and Known Issues";
+    ren.title = noDate;
     await poll(); await settle();
     const [titleEv] = await events(`doc_key = '${renKey}' AND id LIKE '%@title:%'`);
     assert.deepEqual([titleEv?.state, titleEv?.classified_by], ["done", "correction"], "the title change was held and judged");
     const [tc] = await corrOf(renKey);
-    assert.deepEqual([tc.old_title, tc.new_title, tc.added, tc.removed, tc.state], [DEC1, DEC3, "[]", "[]", "done"]);
-    assert.equal((await doc(renKey)).listing_title, DEC3);
-    assert.equal((await doc(renKey)).title, DEC1);
+    assert.deepEqual([tc.old_title, tc.new_title, tc.added, tc.removed, tc.state], [DEC1, noDate, "[]", "[]", "done"]);
     assert.equal((await alertOf(renKey)).title, DEC1);
     releaseHeldEdits(); await settle();
     assert.deepEqual([world.discordEdits.length, notices().length], [editsC, noticesC], "no edit, no Edit message");
     await poll(); await settle();
     assert.equal((await events(`doc_key = '${renKey}' AND id LIKE '%@title:%'`)).length, 1, "the same title isn't a change again");
-    ok("a hotfix thread renamed for a later day doesn't edit an earlier day's alert");
+    ok("a hotfix thread renamed for a later day isn't held; another rename is judged and edits nothing");
 
     // (d) A title correction ("December 2" → "December 1", as the post's notes say): the alert's title is edited.
     const fix = forumPost({ region: "us", categoryId: 348, title: DEC2, topicId: 7303, postNumber: 4,
@@ -1242,6 +1264,54 @@ try {
     ]);
     await settle();
     ok("probes per run stay at 6, alerted posts first");
+
+    // (h) The day's hotfix notes as a forum reply and in the news article rotated to them (the old
+    //     day's notes removed), while the article's first-day alert can still be edited: one alert,
+    //     whichever comes first (2026-11-25).
+    for (const [id, order] of [[41, "forum first"], [42, "article first"]]) {
+      const T1 = "WoW: Forever Hotfixes - December 1, 2026", T2 = "WoW: Forever Hotfixes - December 2, 2026";
+      const tag = id === 41 ? "Kalimdor" : "Northrend";
+      const day1 = [`Fixed ${tag} realms going offline after a long login queue for some players.`, `Fixed a bug where ${tag} flight paths skipped their final stop for all players.`, `Fixed an issue where ${tag} vendors sold reagents at the wrong price today.`];
+      const day2 = [`Fixed ${tag} realms going offline again during the evening login queue.`, `Fixed a bug where ${tag} quest givers did not appear for some low-level players.`, `Fixed an issue where ${tag} mail arrived without its attached items for players.`];
+      world.articles[id] = articlePage(["<b>December 1, 2026</b>", ...day1]);
+      world.newsHtml += newsCard(id, T1, "Hotfixes");
+      await poll(); await settle();
+      const art = `news:${id}`;
+      assert.ok(await alertOf(art), "the article's first day alerted");
+      const alerts0 = alerts().length;
+      const reply = forumPost({ region: "us", categoryId: 348, title: T2, topicId: 7700 + id, postNumber: 12, text: ["<b>December 2, 2026</b>", ...day2].join("\n") });
+      const replyKey = `post:us:${reply.id}`;
+      keys.push(art, replyKey);
+      const rotate = async () => {
+        world.articles[id] = articlePage(["<b>December 2, 2026</b>", ...day2]);
+        world.newsHtml = world.newsHtml.replace(newsCard(id, T1, "Hotfixes"), newsCard(id, T2, "Hotfixes"));
+        await checkedAgo(art, 16);
+        await poll();
+      };
+      const change = async () => (await events(`doc_key = '${art}' AND kind = 'edit'`))[0];
+      if (order === "forum first") {
+        await fresh(reply);
+        await rotate(); await settle();
+        assert.equal((await change()).state, "duplicate", "the article's change is the reply's duplicate");
+        assert.equal((await corrOf(art)).length, 0);
+      } else {
+        // Gemini finds no correction in it: the old day's lines are left alone, the new ones are new notes.
+        world.correctionJudge = input => ({ corrected: [], deleted: [], new_notes: input.added.map((_, i) => i), ignored: [], title_is_correction: false, alerts: [] });
+        await rotate(); await settle({ maxRounds: 1 }); // fetched and held; its correct job is kept back
+        const drained = await (await fakes.fetch("http://fakes/drain")).json();
+        const correct = drained.work.filter(m => m.body.t === "correct");
+        injected.push(...drained.work.filter(m => m.body.t !== "correct")); heldClassify.push(...drained.classify);
+        assert.deepEqual([(await change()).state, correct.length], ["held", 1]);
+        await fresh(reply);
+        assert.equal(alerts().length, alerts0 + 1, "the reply alerts while the article's change is held");
+        injected.push(...correct); await settle();
+        world.correctionJudge = null;
+        const released = await change();
+        assert.deepEqual([released.state, released.duplicate_of], ["duplicate", (await events(`doc_key = '${replyKey}'`))[0].id], "released as the reply's duplicate");
+      }
+      assert.equal(alerts().length, alerts0 + 1, `${order}: one alert`);
+      ok(`the day's hotfix notes in a forum reply and the rotated news article alert once (${order})`);
+    }
 
     // Keeps the digest tests' counts.
     await db.prepare(`UPDATE events SET digest_state = 'sent' WHERE digest_state = 'queued' AND doc_key IN (${keys.map(() => "?").join(",")})`).bind(...keys).run();

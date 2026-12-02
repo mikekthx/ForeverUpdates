@@ -4,7 +4,7 @@ import { clipMarkdown, cutMarkdown, escapeMarkdown, htmlToMarkdown, plainLine, R
 import { balanced as lineBalanced } from "./balanced.mts";
 import { parseNewsListing, extractArticleTitle, titleFromSlug, extractArticleFullText, articleProbe } from "../src/lib/news.ts";
 import { focusEdit, lineChanges, markAddedLines, updateFocus, UPDATE_MARKER } from "../src/lib/diff.ts";
-import { pickForeverCategories, flattenCategoryList, parseTracker, parseSearch, newsPointerArticleId, postText, isNewsCopyExcerpt, titleWithLeadDate } from "../src/lib/forum.ts";
+import { pickForeverCategories, flattenCategoryList, parseTracker, parseSearch, newsPointerArticleId, postText, isNewsCopyExcerpt, titleWithLeadDate, titleDateMs } from "../src/lib/forum.ts";
 import { heuristicClassify, sanitizeClassification } from "../src/lib/classify.ts";
 import { parseRoleInput, readOAuthWebhook, roleNoticePayload, welcomePayload, withRole, webhookUrl } from "../src/lib/discord.ts";
 import { htmlEscape, landingPage, managePage, messagePage } from "../src/lib/pages.ts";
@@ -1015,6 +1015,8 @@ ok("newsPointerArticleId: finds the article behind a forum copy, ignores ordinar
 
 // 2026-12-01: the thread was titled "December 2" when the "**December 1, 2026**" notes went up, then renamed.
 const T = "WoW: Forever Hotfixes - December 2, 2026";
+assert.ok(titleDateMs("WoW: Forever Hotfixes - December 3, 2026") > titleDateMs(T), "the poller's later-day check");
+assert.ok(Number.isNaN(titleDateMs("WoW: Forever Hotfixes")));
 assert.equal(titleWithLeadDate(T, "\n**December 1, 2026**\n**Classes**\n- x"), "WoW: Forever Hotfixes - December 1, 2026");
 assert.equal(titleWithLeadDate(T, "  ### December 1, 2026\n- x"), "WoW: Forever Hotfixes - December 1, 2026", "a heading");
 assert.equal(titleWithLeadDate(T, "**December 2, 2026**\n- x"), T);
@@ -1328,6 +1330,10 @@ ok("geminiModels: the configured order, each model with its own settings");
     `${UPDATE_MARKER}\n**Classes**\n- Stamina gives 12 health.\n[NEW] - Fixed a crash.`);
   assert.equal(retitle("Hotfixes - December 2, 2026 (updated)", "Hotfixes - December 2, 2026", "Hotfixes - December 1, 2026"), "Hotfixes - December 1, 2026 (updated)");
   assert.equal(retitle("Other", "Hotfixes - December 2, 2026", "X"), "Other");
+  // A new title that starts with the old one: a second copy's correction doesn't add it again.
+  const once = retitle("Hotfixes (updated)", "Hotfixes", "Hotfixes - December 1, 2026");
+  assert.equal(once, "Hotfixes - December 1, 2026 (updated)");
+  assert.equal(retitle(once, "Hotfixes", "Hotfixes - December 1, 2026"), once);
 
   const notice = editNoticePayload("Hotfixes [Dec 1]", messageLink("1", "2", "3"), ["15 → 12 health", "a *line* removed"]);
   assert.equal(notice.content, "✏️ **Edit:** [Hotfixes Dec 1](https://discord.com/channels/1/2/3) · 15 → 12 health; a \\*line\\* removed");

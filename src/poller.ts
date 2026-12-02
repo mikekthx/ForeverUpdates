@@ -9,6 +9,7 @@ import { kvGetMany, kvSet, placeholders, recentAlertDocsSql, sqlTime } from "./d
 import { staleBroadcastsStmt } from "./fanout";
 import { recordHealth } from "./health";
 import { errMessage, getHtml, getJson } from "./http";
+import { titleDateMs } from "./lib/forum";
 import { articleProbe } from "./lib/news";
 import { sha256Hex } from "./lib/text";
 import { collectSources, forumRegions, mergeHits, resolveAllCategories } from "./sources";
@@ -164,8 +165,9 @@ async function heldTitleChanges(db: D1Database, changed: Hit[], existing: Map<st
   for (const h of changed.filter(h => eligible.has(h.key))) {
     const e = existing.get(h.key)!;
     stmts.push(db.prepare("UPDATE documents SET listing_title = ? WHERE key = ?").bind(h.title, h.key));
-    // Not when the stored title already says it: titleWithLeadDate took the date from the post's notes.
-    if (e.listing_title == null || h.title === e.title) continue;
+    // Not when the stored title already says it (titleWithLeadDate took the date from the post's
+    // notes), nor when it moves to a later day: the hotfix thread is renamed for each day's notes.
+    if (e.listing_title == null || h.title === e.title || titleDateMs(h.title) > titleDateMs(e.title)) continue;
     const id = `${h.key}@title:${(await sha256Hex(e.title + "\u0000" + h.title)).slice(0, 12)}`;
     stmts.push(db.prepare(
       `INSERT OR IGNORE INTO events (id, doc_key, kind, source, title, url, author, forum_verified, content, state)
@@ -173,8 +175,8 @@ async function heldTitleChanges(db: D1Database, changed: Hit[], existing: Map<st
     ).bind(id, h.key));
     corrections.push({ at: stmts.length, id });
     stmts.push(db.prepare(
-      `INSERT OR IGNORE INTO corrections (event_id, doc_key, added, removed, old_title, new_title)
-       SELECT ?, ?, '[]', '[]', ?, ? WHERE EXISTS (SELECT 1 FROM events WHERE id = ? AND state = 'held')`
+      `INSERT OR IGNORE INTO corrections (event_id, doc_key, added, removed, old_title, new_title, nudged_at)
+       SELECT ?, ?, '[]', '[]', ?, ?, datetime('now') WHERE EXISTS (SELECT 1 FROM events WHERE id = ? AND state = 'held')`
     ).bind(id, h.key, e.title, h.title, id));
   }
   if (!stmts.length) return;

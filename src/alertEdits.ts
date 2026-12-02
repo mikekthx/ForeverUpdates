@@ -102,7 +102,7 @@ export async function processAlertEdit(env: Env, id: string, attempts: number): 
   try {
     await editDiscordMessage(env.DISCORD_WEBHOOK_URL, owner.message_id, alert);
     const guild = await ownerGuildId(env);
-    const link = guild ? messageLink(guild, owner.channel_id, owner.message_id) : null;
+    const link = guild && owner.channel_id ? messageLink(guild, owner.channel_id, owner.message_id) : null;
     await postDiscord(env.DISCORD_WEBHOOK_URL, editNoticePayload(event.title, link, JSON.parse(row.notes)));
     await finish("sent");
     return {};

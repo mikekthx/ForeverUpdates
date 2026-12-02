@@ -183,10 +183,11 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
     if (doc.alerted) {
       held = { added: JSON.stringify(changes.added), removed: JSON.stringify(changes.removed) };
       event = {
+        // The id hashes the removed lines too, so two different deletions are two changes.
         id: `${key}@${shortHash(addedLines.join("\n") + "\n\u0000\n" + removedLines.join("\n"))}`,
         kind: "edit", title: `${title} (updated)`, content,
-        // The removed lines too, so two different deletions don't look like crossposts.
-        fingerprint: await fingerprintEdit(title, [...addedLines, "\u0000", ...removedLines])
+        // Only the added lines, as for any edit, so new notes match their forum copy; all changed lines when nothing is new.
+        fingerprint: await fingerprintEdit(title, added.length ? added : [...addedLines, ...removedLines])
       };
     } else {
       event = { id: `${key}@${shortHash(added.join("\n"))}`, kind: "edit", title: `${title} (updated)`, content, fingerprint: await fingerprintEdit(title, added) };
@@ -210,8 +211,8 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
   // and EU copies at the same moment can't both see "no duplicate yet" (D1 runs a batch as one
   // transaction). The same text from another source (a news edit and a forum reply) counts too. A
   // copy of an event already judged irrelevant is triaged itself: a forum copy is always relevant.
-  // A held change (or one closed as a correction) counts too, so the other copy's change is its
-  // duplicate and corrected once.
+  // A held change isn't matched: it may turn out to be only corrections. It's matched when it's
+  // released (src/corrections.ts).
   const [insert, , stored] = await db.batch([
     db.prepare(
       `INSERT OR IGNORE INTO events (id, doc_key, kind, source, title, url, author, forum_verified, content,
@@ -220,8 +221,7 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
               CASE WHEN dup.id IS NULL THEN ?13 ELSE 'duplicate' END, dup.id, datetime('now'),
               ?14, ?15, ?16, ?17, ?18, ?19, CASE WHEN dup.id IS NULL THEN ?20 END
        FROM (SELECT COALESCE(?12, (SELECT id FROM events WHERE fingerprint = ?10 AND doc_key != ?2
-                       AND created_at > datetime('now', ?11)
-                       AND (state IN ('pending', 'held') OR (state = 'done' AND (relevant = 1 OR classified_by = 'correction')))
+                       AND created_at > datetime('now', ?11) AND (state = 'pending' OR (state = 'done' AND relevant = 1))
                        ORDER BY created_at, id LIMIT 1)) AS id) AS dup`
     ).bind(event.id, key, event.kind, doc.source, event.title, doc.url, author, doc.forum_verified,
       // An untriaged copy has no fingerprint, so it can't make a later event look like a crosspost.
@@ -232,8 +232,8 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
     saveDoc,
     db.prepare("SELECT state FROM events WHERE id = ?").bind(event.id),
     ...(held ? [db.prepare(
-      `INSERT OR IGNORE INTO corrections (event_id, doc_key, added, removed)
-       SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM events WHERE id = ? AND state = 'held')`
+      `INSERT OR IGNORE INTO corrections (event_id, doc_key, added, removed, nudged_at)
+       SELECT ?, ?, ?, ?, datetime('now') WHERE EXISTS (SELECT 1 FROM events WHERE id = ? AND state = 'held')`
     ).bind(event.id, key, held.added, held.removed, event.id)] : [])
   ]);
   const inserted = (insert.meta?.changes ?? 0) > 0;

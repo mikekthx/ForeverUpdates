@@ -52,7 +52,9 @@ export function sqlTime(ms: number): string {
 export const RECENT_ALERT = `EXISTS (SELECT 1 FROM alert_messages m WHERE m.alert_id = a.id AND m.created_at > datetime('now', '-${ALERT_EDIT_HOURS} hours'))`;
 
 /** Keys of documents with such an alert: its own document, and the documents of its duplicates. */
+/** Driven from the recent alert_messages rows (idx_alert_messages_created, idx_events_dup), not a scan of events. */
 export function recentAlertDocsSql(): string {
-  return `SELECT a.doc_key FROM events a WHERE ${RECENT_ALERT}
-          UNION SELECT e.doc_key FROM events e JOIN events a ON a.id = e.duplicate_of WHERE ${RECENT_ALERT}`;
+  const recent = `m.created_at > datetime('now', '-${ALERT_EDIT_HOURS} hours')`;
+  return `SELECT a.doc_key FROM alert_messages m JOIN events a ON a.id = m.alert_id WHERE ${recent}
+          UNION SELECT e.doc_key FROM alert_messages m JOIN events e ON e.duplicate_of = m.alert_id WHERE ${recent}`;
 }
