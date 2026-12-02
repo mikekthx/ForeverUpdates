@@ -8,6 +8,7 @@
  *  deliver: (re)send a critical alert to Discord.
  *  fanout:  send an alert or digest to other servers' channels (src/fanout.ts).
  *  edit:    edit a sent alert in every channel and post an Edit message (src/alertEdits.ts).
+ *  correct: judge a change to an alerted post and correct its recent alerts (src/corrections.ts).
  */
 
 import {
@@ -15,6 +16,7 @@ import {
   BASELINE_MAX_FETCHES, HOTFIX_TITLE, NUDGE_AFTER_MIN, REGIONS, WATCH_MIN_NEW_CHARS, WORK_MAX_ATTEMPTS
 } from "./config";
 import { processAlertEdit } from "./alertEdits";
+import { processCorrect } from "./corrections";
 import { bumpCounter } from "./db";
 import { maybeSendDigest } from "./digest";
 import { DiscordError, postDiscord } from "./discord";
@@ -41,6 +43,7 @@ export async function handleWorkBatch(batch: MessageBatch<WorkMessage>, env: Env
         : body.t === "deliver" ? await processDeliver(env, body.id, msg.attempts)
         : body.t === "digest" ? await processDigest(env, body.at)
         : body.t === "edit" ? await processAlertEdit(env, body.id, msg.attempts)
+        : body.t === "correct" ? await processCorrect(env, body.id, msg.attempts)
         : (await processFanout(env, body.id), {});
       if (out.retryAfterSec) msg.retry({ delaySeconds: out.retryAfterSec });
       else msg.ack();

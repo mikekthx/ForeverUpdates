@@ -1,5 +1,7 @@
 /** Small D1 helpers. */
 
+import { ALERT_EDIT_HOURS } from "./config";
+
 export interface KvRow { value: string; updated_at: string }
 
 export function placeholders(n: number): string {
@@ -44,4 +46,13 @@ export function hoursSince(sqliteUtc: string): number {
 /** SQLite datetime string for a JS time, e.g. '2026-11-04 23:00:00'. */
 export function sqlTime(ms: number): string {
   return new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+}
+
+/** Alerts that can still be edited: delivered somewhere within ALERT_EDIT_HOURS. Use with the alias `a` for events. */
+export const RECENT_ALERT = `EXISTS (SELECT 1 FROM alert_messages m WHERE m.alert_id = a.id AND m.created_at > datetime('now', '-${ALERT_EDIT_HOURS} hours'))`;
+
+/** Keys of documents with such an alert: its own document, and the documents of its duplicates. */
+export function recentAlertDocsSql(): string {
+  return `SELECT a.doc_key FROM events a WHERE ${RECENT_ALERT}
+          UNION SELECT e.doc_key FROM events e JOIN events a ON a.id = e.duplicate_of WHERE ${RECENT_ALERT}`;
 }

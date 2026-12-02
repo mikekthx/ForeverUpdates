@@ -37,6 +37,7 @@ export type WorkMessage =
   | { t: "deliver"; id: string }
   | { t: "fanout"; id: string }      // a broadcast to other servers' webhooks
   | { t: "edit"; id: string }        // an alert edit (alert_edits.id), once its window ends
+  | { t: "correct"; id: string }     // a held change to judge as corrections (corrections.event_id)
   | { t: "digest"; at: string };     // the daily digest, due as of this cron time (ISO)
 
 export interface ClassifyMessage { id: string }

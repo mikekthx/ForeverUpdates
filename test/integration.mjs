@@ -25,7 +25,8 @@ const world = {
   // Other servers' webhooks: the id each message went to (parallel to discord), OAuth codes, deletes.
   discordTo: [], oauthCodes: {}, oauthExchanges: 0, deletedWebhooks: [], goneWebhooks: new Set(), webhookFail: {},
   webhook429: {}, msgSeq: 0, discordSent: [], discordEdits: [], deletedMessages: new Set(), onWebhookPost: null, // onWebhookPost(id): runs while a post is in flight, before Discord answers
-  heldEdits: [] // delayed "edit" work messages, held until releaseHeldEdits()
+  heldEdits: [], // delayed "edit" work messages, held until releaseHeldEdits()
+  correctionJudge: null // input => the correction verdict Gemini returns (default: defaultCorrectionJudge)
 };
 
 const siteJson = region => ({
@@ -55,6 +56,34 @@ function judge(title, content, verified) {
     is_forever_relevant: relevant, is_critical: critical,
     category: critical ? "Server Status" : "Developer Blue Post",
     summary: `Summary of: ${title}`.slice(0, 200), urgency_rationale: critical ? "Outage/queue" : "Routine"
+  };
+}
+
+/** The correction prompt read back: removed/added lines, the new title, and each alert's shown text. */
+function correctionInput(prompt) {
+  const lines = tag => [...(prompt.match(new RegExp(`<${tag}>\\n([\\s\\S]*?)\\n?</${tag}>`))?.[1] ?? "").matchAll(/<line idx="\d+"[^>]*>(.*)<\/line>/g)].map(m => m[1]);
+  return {
+    newTitle: prompt.match(/<new_title>(.*)<\/new_title>/)?.[1] ?? null,
+    removed: lines("removed"), added: lines("added"),
+    alerts: [...prompt.matchAll(/<alert ref="(\d+)">\n[\s\S]*?<shown>\n([\s\S]*?)\n<\/shown>/g)].map(([, ref, shown]) => ({ ref: Number(ref), shown }))
+  };
+}
+/** Mock correction judge: a removed and an added line equal but for their digits are a correction. */
+function defaultCorrectionJudge({ newTitle, removed, added, alerts }) {
+  const corrected = [], usedAdded = new Set();
+  removed.forEach((r, from) => {
+    const to = added.findIndex((a, i) => !usedAdded.has(i) && a.replace(/\d/g, "") === r.replace(/\d/g, ""));
+    if (to >= 0) { usedAdded.add(to); corrected.push({ from, to }); }
+  });
+  const date = newTitle?.match(/[A-Z][a-z]+ \d{1,2}, \d{4}/)?.[0];
+  const first = corrected[0];
+  return {
+    corrected,
+    deleted: removed.map((_, i) => i).filter(i => !corrected.some(c => c.from === i)),
+    new_notes: added.map((_, i) => i).filter(i => !usedAdded.has(i)),
+    ignored: [],
+    title_is_correction: !!date && !!alerts[0]?.shown.includes(date),
+    alerts: alerts.map(a => ({ ref: a.ref, summary: "Corrected summary", edit_note: first ? `${removed[first.from]} → ${added[first.to]}` : "" }))
   };
 }
 
@@ -104,6 +133,11 @@ async function outbound(request) {
     if (mode === "daily") return jsonRes({ error: { code: 429, message: "Quota exceeded for metric: GenerateRequestsPerDayPerProjectPerModel" } }, 429);
     if (mode === "rate") return jsonRes({ error: { code: 429, message: "Quota exceeded for metric: GenerateRequestsPerMinutePerProjectPerModel" } }, 429);
     if (mode === "error") return jsonRes({ error: { code: 500, message: "internal" } }, 500);
+    if (prompt.startsWith("Judge these changes.")) { // a post's changes to judge as corrections
+      const input = correctionInput(prompt);
+      const verdict = world.correctionJudge ? await world.correctionJudge(input) : defaultCorrectionJudge(input);
+      return jsonRes({ candidates: [{ content: { parts: [{ text: JSON.stringify(verdict) }] }, finishReason: "STOP" }] });
+    }
     if (prompt.startsWith("Write one TL;DR")) { // the digest's thread TL;DRs
       const threads = [...prompt.matchAll(/<thread ref="(\d+)">\n<title>([^<]*)<\/title>\n([\s\S]*?)\n<\/thread>/g)];
       const results = threads.map(([, ref, title, posts]) => ({ ref, summary: `${title}: ${posts.split("<post>").length - 1} posts summed up.` }));
@@ -753,6 +787,243 @@ try {
       db.prepare("DELETE FROM events WHERE id = ?").bind(alertId)
     ]);
     ok("an alert edit updates every channel's message and posts one Edit message each");
+  }
+
+  // 3l. Corrections: Blizzard fixes a post that already alerted. Gemini sorts the changed lines; the
+  //     alert's stored text is corrected and an edit queued; only new notes are released as an alert.
+  {
+    const MARKER = "[EDITED: lines marked [NEW] were added since the last check]", DATE = "**December 1, 2026**";
+    const TITLE = "WoW: Forever Hotfixes - December 1, 2026";
+    const wrong = "- Stamina gives 15 health.", right = "- Stamina gives 12 health.";
+    const rested = "- Rested experience builds 5% faster in inns.", restedFixed = "- Rested experience builds 10% faster in inns.";
+    const other = "- Fixed a bug where mounts ran slowly in Ashenvale.";
+    const urgentLine = "Realms will restart for emergency maintenance at 3 PM today.";
+    let seq = 0;
+    // A sent alert of a post, delivered `deliveredHoursAgo` ago to the owner's channel.
+    const seedAlert = async ({ content = [DATE, wrong, rested, other].join("\n"), deliveredHoursAgo = 1, title = TITLE } = {}) => {
+      const key = `post:us:corr-${++seq}`, alertId = `${key}@new`, url = `https://us.forums.blizzard.com/en/wow/t/t/${7100 + seq}/3`;
+      await db.batch([
+        db.prepare(`INSERT INTO documents (key, kind, region, source, url, title, author, body, status) VALUES (?, 'post', 'us', 'Blue Post (US)', ?, ?, 'Kaivax', ?, 'ok')`)
+          .bind(key, url, title, content),
+        db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, forum_verified, content, state, relevant, critical, summary, alert_state, created_at)
+          VALUES (?, ?, 'new', 'Blue Post (US)', ?, ?, 'Kaivax', 1, ?, 'done', 1, 1, 'Stamina gives 15 health.', 'sent', datetime('now', '-2 hours'))`)
+          .bind(alertId, key, title, url, content),
+        db.prepare("INSERT INTO alert_messages (alert_id, webhook_id, message_id, channel_id, created_at) VALUES (?, '', ?, '100', datetime('now', ?))")
+          .bind(alertId, String(6_000_000 + seq), `-${deliveredHoursAgo} hours`)
+      ]);
+      return { key, alertId, url };
+    };
+    // A held edit of that post (its added lines marked [NEW]) and its corrections row.
+    const seedHeld = async ({ key, url }, { removed = [wrong], added = [right], minutesAgo = 0, oldTitle = null, newTitle = null } = {}) => {
+      const heldId = `${key}@h${++seq}`, ago = `-${minutesAgo} minutes`;
+      const lines = ls => JSON.stringify(ls.map(line => ({ line, section: DATE })));
+      await db.batch([
+        db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, forum_verified, content, state, created_at)
+          VALUES (?, ?, 'edit', 'Blue Post (US)', ?, ?, 'Kaivax', 1, ?, 'held', datetime('now', ?))`)
+          .bind(heldId, key, `${TITLE} (updated)`, url, [MARKER, DATE, ...added.map(l => `[NEW] ${l}`), other].join("\n"), ago),
+        db.prepare("INSERT INTO corrections (event_id, doc_key, added, removed, old_title, new_title, created_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now', ?))")
+          .bind(heldId, key, lines(added), lines(removed), oldTitle, newTitle, ago)
+      ]);
+      return heldId;
+    };
+    const ev = id => db.prepare("SELECT * FROM events WHERE id = ?").bind(id).first();
+    const corr = id => db.prepare("SELECT state, attempts FROM corrections WHERE event_id = ?").bind(id).first();
+    const editsOf = async id => (await db.prepare("SELECT notes FROM alert_edits WHERE alert_id = ?").bind(id).all()).results;
+    const newLines = content => content.split("\n").filter(l => l.startsWith("[NEW] "));
+    const notices = () => world.discord.filter(m => m.content?.startsWith("✏️ **Edit:**"));
+    const sendDue = async alertId => { // the 10-minute window has ended: run the held edit job
+      await db.prepare("UPDATE alert_edits SET due_at = datetime('now', '-1 minute') WHERE alert_id = ?").bind(alertId).run();
+      releaseHeldEdits(); await settle();
+    };
+
+    // (a) A fixed number.
+    {
+      const alert = await seedAlert(), { alertId } = alert;
+      const heldId = await seedHeld(alert);
+      queueWork({ t: "correct", id: heldId }); await settle();
+      const a = await db.prepare("SELECT content, summary FROM events WHERE id = ?").bind(alertId).first();
+      assert.ok(a.content.includes("12 health") && !a.content.includes("15 health"));
+      assert.equal(a.summary, "Corrected summary");
+      assert.deepEqual(JSON.parse((await db.prepare("SELECT notes FROM alert_edits WHERE alert_id = ? AND state = 'pending'").bind(alertId).first()).notes), ["- Stamina gives 15 health. → - Stamina gives 12 health."]);
+      assert.equal(world.heldEdits.length, 1);
+      assert.deepEqual([world.heldEdits[0].body, world.heldEdits[0].delaySeconds], [{ t: "edit", id: `${alertId}|${heldId}` }, 600]);
+      assert.deepEqual(Object.values(await db.prepare("SELECT state, classified_by FROM events WHERE id = ?").bind(heldId).first()), ["done", "correction"]);
+      assert.equal((await corr(heldId)).state, "done");
+      world.heldEdits.splice(0);
+      ok("a corrected number fixes the alert's text and summary, queues one edit, and closes the held change");
+    }
+
+    // (b) A correction plus a new urgent line: only the new line stays [NEW] and alerts.
+    {
+      const alert = await seedAlert();
+      const heldId = await seedHeld(alert, { added: [right, urgentLine] });
+      const alerts0 = alerts().length;
+      queueWork({ t: "correct", id: heldId }); await settle();
+      const held = await ev(heldId);
+      assert.deepEqual(newLines(held.content), [`[NEW] ${urgentLine}`]);
+      assert.deepEqual([held.state, held.alert_state], ["done", "sent"]);
+      const sent = alerts().slice(alerts0);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].embeds[0].title, `${TITLE} (updated)`);
+      assert.ok(sent[0].embeds[0].description.includes("emergency maintenance") && !sent[0].embeds[0].description.includes("12 health"), "the correction isn't shown as new");
+      assert.ok((await ev(alert.alertId)).content.includes("12 health"), "the original alert is corrected too");
+      assert.equal((await editsOf(alert.alertId)).length, 1);
+      world.heldEdits.splice(0);
+      ok("a correction with a new urgent line: the alert is corrected and only the new line alerts, as (updated)");
+    }
+
+    // (c) Two corrections two minutes apart: one edit with both notes, one Edit message per channel.
+    {
+      const sub = "700000000000000004";
+      await db.prepare("INSERT INTO webhooks (id, token, guild_id, channel_id, manage_hash) VALUES (?, ?, ?, ?, 'h')").bind(sub, `tok_${sub}_${"x".repeat(40)}`, `9000${sub}`, `${sub}00`).run();
+      const alert = await seedAlert(), { alertId } = alert;
+      await db.batch([
+        db.prepare("INSERT INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, ?, '6100001', ?)").bind(alertId, sub, `${sub}00`),
+        db.prepare("INSERT INTO broadcasts (id, kind, payload) VALUES (?, 'alert', '{}')").bind(alertId)
+      ]);
+      const first = await seedHeld(alert, { minutesAgo: 2 });
+      const second = await seedHeld(alert, { removed: [rested], added: [restedFixed] });
+      queueWork({ t: "correct", id: second }); queueWork({ t: "correct", id: first });
+      assert.equal((await settle()).retried, 1, "the newer one waits for the older");
+      const edits = await editsOf(alertId);
+      assert.equal(edits.length, 1);
+      assert.deepEqual(JSON.parse(edits[0].notes), [`${wrong} → ${right}`, `${rested} → ${restedFixed}`]);
+      const content = (await ev(alertId)).content;
+      assert.ok(content.includes("12 health") && content.includes("10% faster"));
+      const payload = (await db.prepare("SELECT payload FROM broadcasts WHERE id = ?").bind(alertId).first()).payload;
+      assert.ok(payload.includes("12 health") && payload.includes("10% faster"), "subscribers not yet sent get the corrected alert");
+      assert.equal(world.heldEdits.length, 1, "one edit job");
+      const n0 = notices().length;
+      await sendDue(alertId);
+      const posted = notices().slice(n0);
+      assert.equal(posted.length, 2, "one Edit message per channel");
+      assert.ok(posted.every(n => n.content.includes("12 health") && n.content.includes("10% faster")));
+      await db.batch([
+        db.prepare("DELETE FROM deliveries WHERE webhook_id = ?").bind(sub),
+        db.prepare("DELETE FROM broadcasts WHERE id = ? OR id LIKE ?").bind(alertId, `edit:${alertId}|%`),
+        db.prepare("DELETE FROM webhooks WHERE id = ?").bind(sub)
+      ]);
+      ok("two corrections in one window: applied in order, one edit with both notes, one Edit message per channel");
+    }
+
+    // (d) Gemini overloaded, with an urgent new line: the change alerts now and the correction waits.
+    //     Once Gemini is back, the sweeper retries it: the original alert is corrected, not the (updated) one.
+    {
+      const alert = await seedAlert(), { alertId } = alert;
+      const heldId = await seedHeld(alert, { added: [right, urgentLine] });
+      world.geminiMode = "overloaded";
+      const alerts0 = alerts().length;
+      queueWork({ t: "correct", id: heldId }); await settle({ retries: false });
+      assert.deepEqual(parked.splice(0).map(p => p.body), [{ t: "correct", id: heldId }], "the correction is retried later");
+      const held = await ev(heldId);
+      assert.equal(newLines(held.content).length, 2, "every added line stays marked");
+      assert.equal(held.alert_state, "sent");
+      assert.equal(alerts().length, alerts0 + 1, "the urgent line alerts now");
+      assert.deepEqual(await corr(heldId), { state: "pending", attempts: 0 });
+      assert.ok((await ev(alertId)).content.includes("15 health"));
+      world.geminiMode = "ok";
+      await db.prepare("DELETE FROM kv WHERE key LIKE 'pause:%'").run();
+      await db.prepare("UPDATE corrections SET nudged_at = datetime('now', '-21 minutes') WHERE event_id = ?").bind(heldId).run();
+      await poll(); await settle();
+      assert.equal((await corr(heldId)).state, "done");
+      assert.ok((await ev(alertId)).content.includes("12 health"));
+      assert.equal((await ev(heldId)).content, held.content, "the (updated) alert isn't touched");
+      assert.equal((await editsOf(heldId)).length, 0);
+      const n0 = notices().length;
+      await sendDue(alertId);
+      assert.equal(notices().length, n0 + 1, "an Edit message follows");
+      ok("Gemini overloaded: a new urgent line alerts at once; the correction is applied once Gemini is back");
+    }
+
+    // (e) The alert went out 49 hours ago: too old to edit.
+    {
+      const alert = await seedAlert({ deliveredHoursAgo: 49 });
+      const heldId = await seedHeld(alert);
+      const calls0 = world.geminiCalls.length;
+      queueWork({ t: "correct", id: heldId }); await settle();
+      assert.equal((await corr(heldId)).state, "expired");
+      assert.deepEqual(Object.values(await db.prepare("SELECT state, classified_by FROM events WHERE id = ?").bind(heldId).first()), ["done", "correction"]);
+      assert.ok((await ev(alert.alertId)).content.includes("15 health"));
+      assert.equal((await editsOf(alert.alertId)).length, 0);
+      assert.equal(world.geminiCalls.length, calls0, "Gemini isn't asked");
+      ok("an alert older than 48 hours isn't edited; its correction expires");
+    }
+
+    // (f) Gemini keeps answering garbage: the correction expires after 3 bad answers.
+    {
+      const alert = await seedAlert();
+      const heldId = await seedHeld(alert);
+      world.correctionJudge = () => "garbage";
+      const calls0 = world.geminiCalls.length;
+      queueWork({ t: "correct", id: heldId }); await settle();
+      world.correctionJudge = null;
+      assert.equal(world.geminiCalls.length, calls0 + 6, "3 tries, both models each");
+      assert.equal((await corr(heldId)).state, "expired");
+      assert.deepEqual(Object.values(await db.prepare("SELECT state, classified_by FROM events WHERE id = ?").bind(heldId).first()), ["done", "correction"]);
+      assert.ok((await ev(alert.alertId)).content.includes("15 health"));
+      assert.equal((await editsOf(alert.alertId)).length, 0);
+      ok("Gemini answering garbage: the correction expires after 3 bad answers");
+    }
+
+    // (g) Gemini writes a note, but this copy already shows the corrected text: no edit.
+    {
+      const alert = await seedAlert({ content: [DATE, right, rested, other].join("\n") });
+      const heldId = await seedHeld(alert);
+      queueWork({ t: "correct", id: heldId }); await settle();
+      const a = await ev(alert.alertId);
+      assert.deepEqual([a.content, a.summary], [[DATE, right, rested, other].join("\n"), "Stamina gives 15 health."]);
+      assert.equal((await editsOf(alert.alertId)).length, 0);
+      assert.equal((await corr(heldId)).state, "done");
+      assert.equal(world.heldEdits.length, 0);
+      ok("a note alone never edits an alert whose text didn't change");
+    }
+
+    // (h) Another job changes one of two alerts while Gemini is judging: the other is corrected now,
+    //     the changed one on the retry, from its fresh text. Each gets one note.
+    {
+      const alert = await seedAlert(), { key, alertId } = alert, laterId = `${key}@later`;
+      await db.batch([
+        db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, forum_verified, content, state, summary, alert_state, created_at)
+          VALUES (?, ?, 'edit', 'Blue Post (US)', ?, ?, 'Kaivax', 1, ?, 'done', 'Stamina note.', 'sent', datetime('now', '-1 hour'))`)
+          .bind(laterId, key, `${TITLE} (updated)`, alert.url, [MARKER, DATE, `[NEW] ${wrong}`].join("\n")),
+        db.prepare("INSERT INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, '', '6200001', '100')").bind(laterId)
+      ]);
+      const heldId = await seedHeld(alert);
+      world.correctionJudge = async input => {
+        world.correctionJudge = null;
+        await db.prepare("UPDATE events SET summary = 'Changed meanwhile.', content = content || ? WHERE id = ?").bind(`\n[NEW] ${other}`, laterId).run();
+        return defaultCorrectionJudge(input);
+      };
+      queueWork({ t: "correct", id: heldId });
+      assert.equal((await settle()).retried, 1, "retried once");
+      assert.ok((await ev(alertId)).content.includes("12 health"));
+      const later = (await ev(laterId)).content;
+      assert.ok(later.includes(`[NEW] ${right}`) && later.includes(other) && !later.includes("15 health"), "applied to the fresh text");
+      assert.deepEqual([(await editsOf(alertId)).length, (await editsOf(laterId)).length], [1, 1]);
+      assert.deepEqual(JSON.parse((await editsOf(alertId))[0].notes), [`${wrong} → ${right}`], "no second note");
+      assert.equal((await corr(heldId)).state, "done");
+      assert.equal((await ev(heldId)).state, "done");
+      world.heldEdits.splice(0);
+      ok("an alert changed while Gemini judged is corrected on the retry; the other isn't noted twice");
+    }
+
+    // (i) The thread's title is corrected to the date its notes show: the alert's title follows.
+    {
+      const wrongTitle = "WoW: Forever Hotfixes - December 2, 2026";
+      const alert = await seedAlert({ title: wrongTitle });
+      const heldId = await seedHeld(alert, { removed: [], added: [], oldTitle: wrongTitle, newTitle: TITLE });
+      queueWork({ t: "correct", id: heldId }); await settle();
+      assert.equal((await ev(alert.alertId)).title, TITLE);
+      assert.equal((await doc(alert.key)).title, TITLE);
+      assert.equal((await editsOf(alert.alertId)).length, 1);
+      assert.deepEqual(Object.values(await db.prepare("SELECT state, classified_by FROM events WHERE id = ?").bind(heldId).first()), ["done", "correction"]);
+      world.heldEdits.splice(0);
+      ok("a corrected thread title retitles the alert and the document");
+    }
+
+    await db.batch(["documents", "corrections"].map(t => db.prepare(`DELETE FROM ${t} WHERE ${t === "documents" ? "key" : "doc_key"} LIKE 'post:us:corr-%'`))
+      .concat(["alert_messages", "alert_edits"].map(t => db.prepare(`DELETE FROM ${t} WHERE alert_id LIKE 'post:us:corr-%'`)),
+        db.prepare("DELETE FROM events WHERE doc_key LIKE 'post:us:corr-%'")));
   }
 
   // 4. Article page fails once → retried (not classified from its teaser), then classified in full.
@@ -1701,6 +1972,33 @@ try {
     await db.prepare("DELETE FROM deliveries").run();
     await db.prepare("DELETE FROM broadcasts WHERE id IN ('orphan', 'recent')").run();
     ok("fan-out: a channel removed by hand is ignored; broadcasts older than 7 days are cleaned up");
+  }
+
+  // The digest's cleanup ends finished watches, except for posts whose alert can still be edited
+  // (delivered within 48 hours), and their crosspost copies.
+  {
+    const keys = ["post:us:prune-alerted", "post:eu:prune-copy", "post:us:prune-old"];
+    await db.batch([
+      ...keys.map(k => db.prepare(`INSERT INTO documents (key, kind, source, url, title, author, body, status, watch_tier, watch_until)
+        VALUES (?, 'post', 'Blue Post (US)', 'https://x', 'T', 'Kaivax', 'baseline', 'ok', 2, datetime('now', '-1 day'))`).bind(k)),
+      db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, content, state, duplicate_of) VALUES
+        ('post:us:prune-alerted@new', 'post:us:prune-alerted', 'new', 's', 'T', 'u', 'a', 'x', 'done', NULL),
+        ('post:eu:prune-copy@new', 'post:eu:prune-copy', 'new', 's', 'T', 'u', 'a', 'x', 'duplicate', 'post:us:prune-alerted@new'),
+        ('post:us:prune-old@new', 'post:us:prune-old', 'new', 's', 'T', 'u', 'a', 'x', 'done', NULL)`),
+      db.prepare(`INSERT INTO alert_messages (alert_id, webhook_id, message_id, channel_id, created_at) VALUES
+        ('post:us:prune-alerted@new', '', '1', '100', datetime('now', '-1 hour')), ('post:us:prune-old@new', '', '2', '100', datetime('now', '-49 hours'))`)
+    ]);
+    await db.prepare("DELETE FROM kv WHERE key IN ('digest:last', 'digest:inflight')").run();
+    assert.equal((await call("/run-digest")).status, 200);
+    const kept = [];
+    for (const k of keys) { const d = await doc(k); kept.push([d.watch_tier, d.body]); }
+    assert.deepEqual(kept, [[2, "baseline"], [2, "baseline"], [0, null]]);
+    await db.batch([
+      db.prepare("DELETE FROM documents WHERE key LIKE 'post:__:prune-%'"),
+      db.prepare("DELETE FROM events WHERE doc_key LIKE 'post:__:prune-%'"),
+      db.prepare("DELETE FROM alert_messages WHERE alert_id LIKE 'post:__:prune-%'")
+    ]);
+    ok("cleanup keeps the baseline of a post whose alert can still be edited, and of its copies");
   }
 
   // A critical thread opener whose title doesn't look operational is watched for edits anyway.
