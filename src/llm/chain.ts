@@ -7,17 +7,18 @@
  */
 
 import {
-  DIGEST_TLDR_TIMEOUT_MS, GEMINI_BACKUP_MODEL, GEMINI_BATCH_CHARS, GEMINI_DEFAULT_MODEL, GEMINI_MODEL_SETTINGS, GEMINI_UNLISTED_MODEL_SETTINGS,
+  DIGEST_TLDR_TIMEOUT_MS, NUDGE_AFTER_MIN, GEMINI_BACKUP_MODEL, GEMINI_BATCH_CHARS, GEMINI_DEFAULT_MODEL, GEMINI_MODEL_SETTINGS, GEMINI_UNLISTED_MODEL_SETTINGS,
   LLM_PAUSE_DAILY_QUOTA_MIN, LLM_PAUSE_OVERLOAD_MIN, LLM_PAUSE_OVERLOAD_REPEAT_MIN, LLM_PAUSE_RATE_LIMIT_MIN,
   WORKERS_AI_DEFAULT_MODEL, WORKERS_AI_ITEM_CHARS
 } from "../config";
 import { bumpCounter, kvGetMany, kvSet } from "../db";
 import type { Classification } from "../lib/classify";
+import type { CorrectionInput, CorrectionVerdict } from "../lib/corrections";
 import { focusEdit } from "../lib/diff";
 import { clip } from "../lib/text";
 import type { Env, ThinkingLevel } from "../types";
 import { LlmError } from "./errors";
-import { classifyWithGemini, summarizeThreadsWithGemini } from "./gemini";
+import { classifyWithGemini, judgeCorrectionWithGemini, summarizeThreadsWithGemini } from "./gemini";
 import type { PromptItem } from "./prompt";
 import { classifyWithWorkersAi } from "./workersAi";
 
@@ -170,4 +171,38 @@ export async function classifyItems(env: Env, items: PromptItem[], waitUntil: nu
     }
   }
   return { results, overflow, waiting, retryAfterSec, errors };
+}
+
+/**
+ * Sorts a changed post's lines with the Gemini models in order, pausing them like classifyItems does.
+ * No answer: retry after the earliest pause ends (300 s when none is known); badAnswer when every model tried gave a bad answer.
+ */
+export async function judgeCorrection(env: Env, input: CorrectionInput):
+  Promise<{ verdict: CorrectionVerdict; by: "gemini" | "gemini-backup" } | { retryAfterSec: number; badAnswer: boolean }> {
+  if (!env.GEMINI_API_KEY) return { retryAfterSec: 300, badAnswer: true };
+  const models = geminiModels(env);
+  const kv = await kvGetMany(env.DB, models.map(m => geminiPauseKey(m.model)));
+  let backAt = Infinity, tried = 0, bad = 0;
+  for (const { provider, model, timeoutMs, thinking } of models) {
+    const until = Date.parse(kv.get(geminiPauseKey(model))?.value ?? "");
+    if (until > Date.now()) { backAt = Math.min(backAt, until); continue; }
+    tried++;
+    try {
+      const verdict = await judgeCorrectionWithGemini(input, env.GEMINI_API_KEY, model, timeoutMs, thinking);
+      await bumpCounter(env.DB, `calls:${provider}`);
+      return { verdict, by: provider };
+    } catch (err) {
+      await bumpCounter(env.DB, `failed:${model}`);
+      if (err instanceof LlmError && err.kind === "other") bad++;
+      const again = err instanceof LlmError && err.kind === "overloaded" && Date.now() - until < 15 * 60_000;
+      const min = again ? LLM_PAUSE_OVERLOAD_REPEAT_MIN : pauseMinutes(err);
+      if (min > 0) {
+        await kvSet(env.DB, geminiPauseKey(model), new Date(Date.now() + min * 60_000).toISOString());
+        backAt = Math.min(backAt, Date.now() + min * 60_000);
+      }
+    }
+  }
+  const retryAfterSec = backAt === Infinity ? 300
+    : Math.min((NUDGE_AFTER_MIN - 5) * 60, Math.max(60, Math.ceil((backAt - Date.now()) / 1000) + 5));
+  return { retryAfterSec, badAnswer: tried > 0 && bad === tried };
 }

@@ -2,9 +2,10 @@
 
 import { fetchWithTimeout } from "../http";
 import { Classification, sanitizeClassification } from "../lib/classify";
+import { CorrectionInput, CorrectionVerdict, sanitizeVerdict } from "../lib/corrections";
 import { clip } from "../lib/text";
 import { LlmError } from "./errors";
-import { GEMINI_BATCH_SCHEMA, GEMINI_THREAD_SCHEMA, PromptItem, SYSTEM_PROMPT, THREAD_PROMPT, renderItem, renderThread } from "./prompt";
+import { CORRECTION_PROMPT, GEMINI_BATCH_SCHEMA, GEMINI_CORRECTION_SCHEMA, GEMINI_THREAD_SCHEMA, PromptItem, SYSTEM_PROMPT, THREAD_PROMPT, renderCorrection, renderItem, renderThread } from "./prompt";
 import type { ThinkingLevel } from "../types";
 
 /** A thinking level from a setting, or the default if it isn't one. */
@@ -41,6 +42,18 @@ export async function summarizeThreadsWithGemini(
     if (Number.isInteger(idx) && idx >= 0 && idx < threads.length && summary) out.set(idx, summary);
   }
   return out;
+}
+
+/** Sorts a post's changes into buckets by line index. Throws LlmError("other") when the answer isn't shaped right. */
+export async function judgeCorrectionWithGemini(
+  input: CorrectionInput, apiKey: string, model: string, timeoutMs: number, thinking: ThinkingLevel
+): Promise<CorrectionVerdict> {
+  const text = await generate(apiKey, model, timeoutMs, thinking, CORRECTION_PROMPT, GEMINI_CORRECTION_SCHEMA, renderCorrection(input));
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { raw = null; }
+  const verdict = sanitizeVerdict(raw, input);
+  if (!verdict) throw new LlmError(`Gemini ${model} answered a correction in the wrong shape`, "other");
+  return verdict;
 }
 
 /** One JSON-mode request; returns the answer's text. */
