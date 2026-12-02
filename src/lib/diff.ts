@@ -2,14 +2,16 @@
 
 import { stripMarkdown } from "./markdown";
 
+/** Lines are compared as the text they show: a change of formatting or link address alone isn't new text. */
+export const normLine = (l: string) => stripMarkdown(l).replace(/\s+/g, " ").trim().toLowerCase();
+
 /**
  * Compares two versions of an article. Returns the lines that are new, and the new text with
  * those lines prefixed "[NEW] ". The marked version keeps unchanged lines (like a repeated
  * "WoW: Forever" section header) as context for the new ones.
  */
 export function markAddedLines(oldText: string, newText: string): { added: string[]; marked: string } {
-  // Compared as the text they show: a change of formatting or link address alone isn't new text.
-  const norm = (l: string) => stripMarkdown(l).replace(/\s+/g, " ").trim().toLowerCase();
+  const norm = normLine;
   const before = new Set(oldText.split("\n").map(norm).filter(Boolean));
   const added: string[] = [];
   const marked: string[] = [];
@@ -27,6 +29,30 @@ export function markAddedLines(oldText: string, newText: string): { added: strin
     }
   }
   return { added, marked: marked.join("\n") };
+}
+
+export interface ChangedLine { line: string; section: string } // section: nearest header line above it, or ""
+
+/** Lines only in `from` (vs `other`), counting repeats: removing one of two identical lines shows. */
+function onlyIn(from: string, other: string): ChangedLine[] {
+  const have = new Map<string, number>();
+  for (const l of other.split("\n")) { const n = normLine(l); if (n) have.set(n, (have.get(n) ?? 0) + 1); }
+  const out: ChangedLine[] = [];
+  let section = "";
+  for (const raw of from.split("\n")) {
+    const line = raw.trimEnd();
+    const n = normLine(line);
+    if (!n) continue;
+    const left = have.get(n) ?? 0;
+    if (left > 0) have.set(n, left - 1); else out.push({ line, section });
+    if (isHeaderLine(line)) section = line;
+  }
+  return out;
+}
+
+/** The lines added to and removed from an article between two versions. */
+export function lineChanges(oldText: string, newText: string): { added: ChangedLine[]; removed: ChangedLine[] } {
+  return { added: onlyIn(newText, oldText), removed: onlyIn(oldText, newText) };
 }
 
 export const UPDATE_MARKER = "[EDITED: lines marked [NEW] were added since the last check]";

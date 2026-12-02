@@ -3,12 +3,14 @@ import { clip, decodeEntities, firstYoutubeLink, htmlToText, localTimes, normali
 import { clipMarkdown, cutMarkdown, escapeMarkdown, htmlToMarkdown, plainLine, RULE, stripMarkdown } from "../src/lib/markdown.ts";
 import { balanced as lineBalanced } from "./balanced.mts";
 import { parseNewsListing, extractArticleTitle, titleFromSlug, extractArticleFullText, articleProbe } from "../src/lib/news.ts";
-import { focusEdit, markAddedLines, updateFocus, UPDATE_MARKER } from "../src/lib/diff.ts";
+import { focusEdit, lineChanges, markAddedLines, updateFocus, UPDATE_MARKER } from "../src/lib/diff.ts";
 import { pickForeverCategories, flattenCategoryList, parseTracker, parseSearch, newsPointerArticleId, postText, isNewsCopyExcerpt, titleWithLeadDate } from "../src/lib/forum.ts";
 import { heuristicClassify, sanitizeClassification } from "../src/lib/classify.ts";
 import { parseRoleInput, readOAuthWebhook, roleNoticePayload, welcomePayload, withRole, webhookUrl } from "../src/lib/discord.ts";
 import { htmlEscape, landingPage, managePage, messagePage } from "../src/lib/pages.ts";
 import { buildDigestMessage, buildAlertPayload, cutAtSentence, shortLink, threadKey, embedTextLength, DISCORD_EMBED_TOTAL_LIMIT, DIGEST_BLUE_POST_COLOR, DIGEST_NEWS_COLOR, ALERT_COLOR, ICON_ALERT, ICON_BLUE_POST, ICON_NEWS } from "../src/lib/discord.ts";
+import { applyCorrections, remarkNewNotes, retitle, sanitizeVerdict } from "../src/lib/corrections.ts";
+import { editNoticePayload, messageLink } from "../src/lib/discord.ts";
 import { fingerprintNew, fingerprintEdit } from "../src/lib/fingerprint.ts";
 import { DiscordError } from "../src/discord.ts";
 import { initialWatchTier } from "../src/poller.ts";
@@ -1223,6 +1225,39 @@ ok("geminiModels: the configured order, each model with its own settings");
   assert.ok(new DiscordError("x", null, 404, 10015).gone);
   assert.ok(new DiscordError("x", null, 401).gone);
   ok("DiscordError: a deleted message is told apart from a deleted webhook");
+}
+
+{
+  assert.deepEqual(lineChanges("**Classes**\n- a\n- a\n- b", "**Classes**\n- a\n- c").removed, [{ line: "- a", section: "**Classes**" }, { line: "- b", section: "**Classes**" }]);
+  assert.deepEqual(lineChanges("- a", "- a\n- c").added.map(c => c.line), ["- c"]);
+
+  const input = { title: "T", newTitle: null,
+    removed: [{ line: "- Stamina gives 15 health.", section: "" }],
+    added: [{ line: "- Stamina gives 12 health.", section: "" }, { line: "- Fixed a crash.", section: "" }, { line: "Last updated Dec 2", section: "" }],
+    alerts: [{ ref: 0, title: "T", shown: "x", summary: "s" }] };
+  const v = sanitizeVerdict({ corrected: [{ from: 0, to: 0 }, { from: 5, to: 1 }], deleted: [0], new_notes: [0], ignored: [2],
+    title_is_correction: true, alerts: [{ ref: 0, summary: "s2", edit_note: "15 →\n12" }, { ref: 7, summary: "", edit_note: "" }] }, input)!;
+  assert.deepEqual(v.corrected, [{ from: 0, to: 0 }]);
+  assert.deepEqual(v.deleted, [], "a removed line in two buckets keeps its first");
+  assert.deepEqual(v.newNotes, [1], "unplaced added line → new notes; added 0 stays a correction");
+  assert.deepEqual(v.ignored, [2]);
+  assert.equal(v.titleCorrected, false);
+  assert.equal(v.alerts.get(0)!.note, "15 → 12");
+  assert.deepEqual([...v.alerts.keys()], [0]);
+  assert.equal(sanitizeVerdict("nope", input), null);
+
+  assert.equal(applyCorrections("**Classes**\n- Stamina gives **15** health.\n- Other.", input, { ...v, deleted: [] }), "**Classes**\n- Stamina gives 12 health.\n- Other.");
+  assert.equal(applyCorrections(`${UPDATE_MARKER}\n[NEW] - Stamina gives 15 health.`, input, v), `${UPDATE_MARKER}\n[NEW] - Stamina gives 12 health.`);
+  assert.equal(remarkNewNotes(`${UPDATE_MARKER}\n**Classes**\n[NEW] - Stamina gives 12 health.\n[NEW] - Fixed a crash.`, ["- Fixed a crash."]),
+    `${UPDATE_MARKER}\n**Classes**\n- Stamina gives 12 health.\n[NEW] - Fixed a crash.`);
+  assert.equal(retitle("Hotfixes - December 2, 2026 (updated)", "Hotfixes - December 2, 2026", "Hotfixes - December 1, 2026"), "Hotfixes - December 1, 2026 (updated)");
+  assert.equal(retitle("Other", "Hotfixes - December 2, 2026", "X"), "Other");
+
+  const notice = editNoticePayload("Hotfixes [Dec 1]", messageLink("1", "2", "3"), ["15 → 12 health", "a *line* removed"]);
+  assert.equal(notice.content, "✏️ **Edit:** [Hotfixes Dec 1](https://discord.com/channels/1/2/3) · 15 → 12 health; a \\*line\\* removed");
+  assert.deepEqual(notice.allowed_mentions, { parse: [] });
+  assert.equal(editNoticePayload("T", null, []).content, "✏️ **Edit:** T · Updated");
+  ok("line changes, correction verdicts, retitle and the Edit notice");
 }
 
 console.log(`\n${n} test groups passed`);

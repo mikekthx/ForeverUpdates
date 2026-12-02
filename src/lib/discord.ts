@@ -128,6 +128,16 @@ function postLines(text: string, title: string): string[] {
   return kept.filter((l, i) => !isRule(l) || (i + 1 < kept.length && !isRule(kept[i + 1])));
 }
 const linkText = (title: string) => escapeMarkdown(clip(title.replace(/[[\]]/g, "").replace(/\s+/g, " ").trim(), 200));
+/** Where a sent message is, for a link to it. */
+export const messageLink = (guildId: string, channelId: string, messageId: string) => `https://discord.com/channels/${guildId}/${channelId}/${messageId}`;
+
+/** The note posted under an alert when it is edited. Mentions are never allowed. */
+export function editNoticePayload(title: string, link: string | null, notes: string[]): Record<string, unknown> {
+  const what = link ? `[${linkText(title)}](${link})` : linkText(title);
+  const text = notes.map(n => escapeMarkdown(n.replace(/\s+/g, " ").trim())).filter(Boolean).join("; ") || "Updated";
+  return { content: clip(`✏️ **Edit:** ${what} · ${text}`, 2000), allowed_mentions: { parse: [] } };
+}
+
 /** A Discord ID (a snowflake), e.g. a role's; anything else is ignored rather than sent. */
 const SNOWFLAKE_RE = /^\d{17,20}$/;
 const ROLE_ID_RE = SNOWFLAKE_RE;
