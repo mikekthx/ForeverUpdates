@@ -21,6 +21,8 @@ interface CorrectionRow {
 }
 interface AlertRow { id: string; source: string; title: string; url: string; content: string; summary: string | null; created_at: string }
 
+type Guard = { sql: string; binds: unknown[] };
+const ALWAYS: Guard = { sql: "1", binds: [] };
 const changed = (r: D1Result | undefined) => (r?.meta?.changes ?? 0) > 0;
 
 export async function processCorrect(env: Env, eventId: string, attempts: number): Promise<{ retryAfterSec?: number }> {
@@ -42,12 +44,15 @@ export async function processCorrect(env: Env, eventId: string, attempts: number
   const row = rowRes.results?.[0] as CorrectionRow | undefined;
   if (!changed(claim) || !row) return row?.state === "pending" && row.waiting ? { retryAfterSec: 60 } : {};
 
-  // 7. The held event: closed (no new notes) or released to classify. Each only while still held.
-  const close = db.prepare("UPDATE events SET state = 'done', classified_by = 'correction' WHERE id = ? AND state = 'held'").bind(eventId);
-  const release = (content: string | null = null, fingerprint: string | null = null) => db.prepare(
+  // 7. The held event: closed (no new notes) or released to classify. Each only while still held
+  // (and while `guard`, an SQL condition with its bound values, holds).
+  const close = (guard: Guard = ALWAYS) => db.prepare(
+    `UPDATE events SET state = 'done', classified_by = 'correction' WHERE id = ? AND state = 'held' AND (${guard.sql})`
+  ).bind(eventId, ...guard.binds);
+  const release = (content: string | null = null, fingerprint: string | null = null, guard: Guard = ALWAYS) => db.prepare(
     `UPDATE events SET state = 'pending', content = COALESCE(?, content), fingerprint = COALESCE(?, fingerprint), nudged_at = datetime('now')
-     WHERE id = ? AND state = 'held'`
-  ).bind(content, fingerprint, eventId);
+     WHERE id = ? AND state = 'held' AND (${guard.sql})`
+  ).bind(content, fingerprint, eventId, ...guard.binds);
   const expire = db.prepare("UPDATE corrections SET state = 'expired', claimed_at = NULL WHERE event_id = ?").bind(eventId);
 
   // 2-3. The alerts it can correct: recent alerts of this document or of the crossposts it copies.
@@ -58,7 +63,7 @@ export async function processCorrect(env: Env, eventId: string, attempts: number
      ORDER BY a.created_at, a.id`
   ).bind(eventId, row.event_created, row.doc_key).all<AlertRow>();
   const alerts = results ?? [];
-  if (!alerts.length) { await db.batch([expire, close]); return {}; }
+  if (!alerts.length) { await db.batch([expire, close()]); return {}; }
 
   // 4. Ask Gemini.
   const input: CorrectionInput = {
@@ -71,7 +76,7 @@ export async function processCorrect(env: Env, eventId: string, attempts: number
   // 6. No answer. Counted only if it was unusable (not Gemini being down); an urgent-looking added
   // line goes out now, all lines marked as before, rather than waiting for Gemini.
   if (!("verdict" in judged)) {
-    if (judged.badAnswer && row.attempts + 1 >= CORRECTION_MAX_BAD_ANSWERS) { await db.batch([expire, close]); return {}; }
+    if (judged.badAnswer && row.attempts + 1 >= CORRECTION_MAX_BAD_ANSWERS) { await db.batch([expire, close()]); return {}; }
     const urgent = input.added.some(c => stripMarkdown(c.line).length >= WATCH_MIN_NEW_CHARS);
     const out = await db.batch([
       db.prepare("UPDATE corrections SET attempts = attempts + ?, nudged_at = datetime('now'), claimed_at = NULL WHERE event_id = ?")
@@ -91,58 +96,62 @@ export async function processCorrect(env: Env, eventId: string, attempts: number
     const said = verdict.alerts.get(ref);
     return [{ a, content, title, summary: said?.summary ?? "", note: said?.note ?? "" }];
   });
-  // Batch A: only if the alert is as read above (another job may have just changed it).
-  const updated = fixes.length ? await db.batch(fixes.map(f => db.prepare(
-    "UPDATE events SET content = ?, title = ?, summary = ? WHERE id = ? AND content = ? AND title = ?"
-  ).bind(f.content, f.title, f.summary, f.a.id, f.a.content, f.a.title))) : [];
-  const applied = fixes.filter((_, i) => changed(updated[i]));
-  const complete = applied.length === fixes.length;
-
-  // Batch B: each corrected alert's stored broadcast (payload only: no new deliveries) and its note,
-  // gathered into the alert's open edit or a new one due in EDIT_BATCH_MIN.
+  // One batch, so a lost run can't leave an alert corrected without its edit. Each alert's note (into
+  // its open edit, or a new one due in EDIT_BATCH_MIN) and stored broadcast (payload only: no new
+  // deliveries) are guarded on its text as read above, since another job may have just changed it;
+  // the alert's own UPDATE comes last, so those guards still see the old row.
   const stmts: D1PreparedStatement[] = [];
+  const alertUpdates: number[] = [];
   const inserts: { at: number; id: string }[] = [];
-  for (const f of applied) {
+  for (const f of fixes) {
+    const asRead: Guard = { sql: "EXISTS (SELECT 1 FROM events WHERE id = ? AND content = ? AND title = ?)", binds: [f.a.id, f.a.content, f.a.title] };
     const sentAt = new Date(Date.parse(f.a.created_at.replace(" ", "T") + "Z"));
     const payload = buildAlertPayload({ source: f.a.source, title: f.title, url: f.a.url, content: f.content, summary: f.summary }, { now: sentAt });
     const editId = `${f.a.id}|${eventId}`;
     stmts.push(
-      db.prepare("UPDATE broadcasts SET payload = ? WHERE id = ?").bind(JSON.stringify(payload), f.a.id),
-      db.prepare("UPDATE alert_edits SET notes = json_insert(notes, '$[#]', ?) WHERE alert_id = ? AND state = 'pending'").bind(f.note, f.a.id),
+      db.prepare(`UPDATE alert_edits SET notes = json_insert(notes, '$[#]', ?) WHERE alert_id = ? AND state = 'pending' AND ${asRead.sql}`)
+        .bind(f.note, f.a.id, ...asRead.binds),
       db.prepare(
         `INSERT INTO alert_edits (id, alert_id, notes, due_at) SELECT ?, ?, json_array(?), datetime('now', ?)
-         WHERE NOT EXISTS (SELECT 1 FROM alert_edits WHERE alert_id = ? AND state = 'pending')`
-      ).bind(editId, f.a.id, f.note, `+${EDIT_BATCH_MIN} minutes`, f.a.id)
+         WHERE NOT EXISTS (SELECT 1 FROM alert_edits WHERE alert_id = ? AND state = 'pending') AND ${asRead.sql}`
+      ).bind(editId, f.a.id, f.note, `+${EDIT_BATCH_MIN} minutes`, f.a.id, ...asRead.binds),
+      db.prepare(`UPDATE broadcasts SET payload = ? WHERE id = ? AND ${asRead.sql}`).bind(JSON.stringify(payload), f.a.id, ...asRead.binds),
+      db.prepare("UPDATE events SET content = ?, title = ?, summary = ? WHERE id = ? AND content = ? AND title = ?")
+        .bind(f.content, f.title, f.summary, f.a.id, f.a.content, f.a.title)
     );
-    inserts.push({ at: stmts.length - 1, id: editId });
+    inserts.push({ at: stmts.length - 3, id: editId });
+    alertUpdates.push(stmts.length - 1);
   }
-  let releasedAt = -1;
-  if (complete) {
-    if (verdict.titleCorrected) {
-      stmts.push(db.prepare("UPDATE documents SET title = ? WHERE key = ? AND title = ?").bind(row.new_title, row.doc_key, row.old_title));
-    }
-    const newNotes = verdict.newNotes.map(i => input.added[i].line);
-    if (newNotes.length) {
-      releasedAt = stmts.length;
-      stmts.push(release(remarkNewNotes(row.event_content, newNotes), await fingerprintEdit(row.doc_title, newNotes)));
-    } else {
-      stmts.push(close);
-    }
-    stmts.push(db.prepare("UPDATE corrections SET state = 'done', claimed_at = NULL WHERE event_id = ? AND state = 'pending'").bind(eventId));
-  } else {
-    // Retried soon: alerts corrected now show no change then, the rest are applied to their fresh text.
-    stmts.push(db.prepare("UPDATE corrections SET claimed_at = NULL WHERE event_id = ?").bind(eventId));
+  // The rest only if every alert now holds its corrected text; otherwise it's retried soon, and
+  // alerts corrected now show no change then while the rest are applied to their fresh text.
+  const allApplied: Guard = !fixes.length ? ALWAYS : {
+    sql: `(SELECT COUNT(*) FROM events WHERE ${fixes.map(() => "(id = ? AND content = ? AND title = ?)").join(" OR ")}) = ${fixes.length}`,
+    binds: fixes.flatMap(f => [f.a.id, f.content, f.title])
+  };
+  if (verdict.titleCorrected) {
+    stmts.push(db.prepare(`UPDATE documents SET title = ? WHERE key = ? AND title = ? AND ${allApplied.sql}`)
+      .bind(row.new_title, row.doc_key, row.old_title, ...allApplied.binds));
   }
+  const newNotes = verdict.newNotes.map(i => input.added[i].line);
+  const releasedAt = newNotes.length ? stmts.length : -1;
+  stmts.push(newNotes.length
+    ? release(remarkNewNotes(row.event_content, newNotes), await fingerprintEdit(row.doc_title, newNotes), allApplied)
+    : close(allApplied));
+  stmts.push(db.prepare(
+    `UPDATE corrections SET state = CASE WHEN ${allApplied.sql} THEN 'done' ELSE state END, claimed_at = NULL
+     WHERE event_id = ? AND state = 'pending'`
+  ).bind(...allApplied.binds, eventId));
   const out = await db.batch(stmts);
 
-  // If a send fails, the sweeper queues the due edit (nudged_at is NULL) and the pending event.
+  // If a send fails (or this run stops here), the sweeper queues the due edit (nudged_at is NULL)
+  // and, after NUDGE_AFTER_MIN, the pending event.
   for (const { at, id } of inserts) {
     if (!changed(out[at])) continue;
     try { await env.WORK.send({ t: "edit", id }, { delaySeconds: EDIT_BATCH_MIN * 60 }); }
     catch (err) { console.warn(`Edit enqueue failed for ${id}; sweeper will retry:`, errMessage(err)); }
   }
   if (releasedAt >= 0 && changed(out[releasedAt])) await queueClassify(env, eventId);
-  return complete ? {} : { retryAfterSec: 30 };
+  return alertUpdates.every(i => changed(out[i])) ? {} : { retryAfterSec: 30 };
 }
 
 async function queueClassify(env: Env, id: string): Promise<void> {

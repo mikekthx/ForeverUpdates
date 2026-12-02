@@ -995,7 +995,17 @@ try {
         return defaultCorrectionJudge(input);
       };
       queueWork({ t: "correct", id: heldId });
-      assert.equal((await settle()).retried, 1, "retried once");
+      assert.equal((await settle({ retries: false })).retried, 1, "retried");
+      // This pass: the unchanged alert is corrected with its note; the changed one gets nothing yet.
+      assert.ok((await ev(alertId)).content.includes("12 health"));
+      assert.ok((await ev(laterId)).content.includes(`[NEW] ${wrong}`));
+      assert.deepEqual([(await editsOf(alertId)).length, (await editsOf(laterId)).length], [1, 0], "no note or edit for the changed alert");
+      assert.equal((await db.prepare("SELECT summary FROM events WHERE id = ?").bind(laterId).first()).summary, "Changed meanwhile.");
+      assert.equal((await ev(heldId)).state, "held", "not closed until every alert is corrected");
+      assert.deepEqual(Object.values(await db.prepare("SELECT state, claimed_at FROM corrections WHERE event_id = ?").bind(heldId).first()), ["pending", null]);
+      assert.equal(world.heldEdits.length, 1);
+      await settle(); // the retry
+      assert.equal(world.heldEdits.length, 2);
       assert.ok((await ev(alertId)).content.includes("12 health"));
       const later = (await ev(laterId)).content;
       assert.ok(later.includes(`[NEW] ${right}`) && later.includes(other) && !later.includes("15 health"), "applied to the fresh text");
