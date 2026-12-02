@@ -236,8 +236,11 @@ function alertPayload(env: Env, row: AlertRow): Record<string, unknown> {
 }
 
 async function sendAlert(env: Env, row: AlertRow): Promise<void> {
-  await postDiscord(env.DISCORD_WEBHOOK_URL, alertPayload(env, row));
-  await env.DB.prepare("UPDATE events SET alert_state = 'sent' WHERE id = ?").bind(row.id).run();
+  const msg = await postDiscord(env.DISCORD_WEBHOOK_URL, alertPayload(env, row), 2, { wait: true });
+  const stmts = [env.DB.prepare("UPDATE events SET alert_state = 'sent' WHERE id = ?").bind(row.id)];
+  // No id in Discord's reply: it took the alert, so it stays sent, just never editable.
+  if (msg) stmts.push(env.DB.prepare("INSERT OR REPLACE INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, '', ?, ?)").bind(row.id, msg.id, msg.channelId));
+  await env.DB.batch(stmts);
   await bumpCounter(env.DB, "alerts");
 }
 

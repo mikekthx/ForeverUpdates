@@ -82,7 +82,7 @@ export async function processFanout(env: Env, id: string): Promise<void> {
   const payload = JSON.parse(broadcast.payload) as Record<string, unknown>;
   const outcomes = await Promise.allSettled(rows.map(r =>
     // No inline waits: a rate-limited channel is retried by a later message instead.
-    postDiscord(webhookUrl(r.webhook_id, r.token), broadcast.kind === "alert" ? withRole(payload, r.role_id) : withRole(payload, null), 0)));
+    postDiscord(webhookUrl(r.webhook_id, r.token), broadcast.kind === "alert" ? withRole(payload, r.role_id) : withRole(payload, null), 0, { wait: broadcast.kind === "alert" })));
 
   const stmts: D1PreparedStatement[] = [];
   const sent: string[] = [];
@@ -92,7 +92,11 @@ export async function processFanout(env: Env, id: string): Promise<void> {
       .bind(state, error && clip(error, 300), id, r.webhook_id, claim));
   outcomes.forEach((o, i) => {
     const r = rows[i];
-    if (o.status === "fulfilled") { sent.push(r.webhook_id); return; }
+    if (o.status === "fulfilled") {
+      sent.push(r.webhook_id);
+      if (o.value) stmts.push(db.prepare("INSERT OR REPLACE INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, ?, ?, ?)").bind(id, r.webhook_id, o.value.id, o.value.channelId));
+      return;
+    }
     const err = o.reason;
     const msg = errMessage(err);
     if (err instanceof DiscordError && err.gone) {

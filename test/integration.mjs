@@ -24,7 +24,7 @@ const world = {
   discordFailNext: 0, discordFailStatus: 500, discordDropReplyNext: 0, discord: [], geminiCalls: [],
   // Other servers' webhooks: the id each message went to (parallel to discord), OAuth codes, deletes.
   discordTo: [], oauthCodes: {}, oauthExchanges: 0, deletedWebhooks: [], goneWebhooks: new Set(), webhookFail: {},
-  webhook429: {}, onWebhookPost: null // onWebhookPost(id): runs while a post is in flight, before Discord answers
+  webhook429: {}, msgSeq: 0, discordSent: [], discordEdits: [], deletedMessages: new Set(), onWebhookPost: null // onWebhookPost(id): runs while a post is in flight, before Discord answers
 };
 
 const siteJson = region => ({
@@ -128,16 +128,29 @@ async function outbound(request) {
     const del = url.pathname.match(/^\/api\/v10\/webhooks\/(\d+)\/([\w-]+)$/);
     if (del && request.method === "DELETE") { world.deletedWebhooks.push(del[1]); return new Response(null, { status: 204 }); }
     const hookId = url.pathname.match(/^\/api\/webhooks\/(\d+)\//)?.[1];
-    const body = await request.json();
+    const isGet = request.method === "GET";
+    const body = isGet ? null : await request.json();
     if (world.goneWebhooks.has(hookId)) return jsonRes({ message: "Unknown Webhook", code: 10015 }, 404);
     if (world.webhookFail[hookId] > 0) { world.webhookFail[hookId]--; return new Response("bad gateway", { status: 502 }); }
     if (world.webhook429[hookId] > 0) { world.webhook429[hookId]--; return jsonRes({ message: "You are being rate limited.", retry_after: 2, global: false }, 429); }
     if (world.onWebhookPost) await world.onWebhookPost(hookId);
     if (world.discordFailNext > 0) { world.discordFailNext--; return new Response("boom", { status: world.discordFailStatus }); }
+    if (isGet) return jsonRes({ guild_id: `9000${hookId}`, channel_id: `${hookId}00` });
+    if (request.method === "PATCH") {
+      const mid = url.pathname.match(/\/messages\/(\d+)$/)?.[1];
+      if (world.deletedMessages.has(mid)) return jsonRes({ code: 10008, message: "Unknown Message" }, 404);
+      world.discordEdits.push({ hookId, mid, body });
+      return jsonRes({ id: mid });
+    }
     world.discord.push(body);
     world.discordTo.push(hookId);
     // Discord took the message, but no answer arrives before the bot's 10 s timeout.
     if (world.discordDropReplyNext > 0) { world.discordDropReplyNext--; await new Promise(r => setTimeout(r, 11_000)); }
+    if (url.searchParams.get("wait") === "true") {
+      const id = String(++world.msgSeq + 1_000_000);
+      world.discordSent.push({ hookId, id, body });
+      return jsonRes({ id, channel_id: `${hookId}00` });
+    }
     return new Response(null, { status: 204 });
   }
   throw new Error(`Unexpected outbound fetch: ${request.url}`);
@@ -613,6 +626,25 @@ try {
   await poll(); await settle();
   assert.equal(alerts().length, aheadAlerts + 1, "no second alert");
   ok("a hotfix reply under a thread title a day ahead: titled with its notes' date, which isn't repeated above them");
+
+  // 3j. Each alert's message IDs are saved: the owner's channel ('') and every subscribed channel.
+  {
+    const hid = "700000000000000001";
+    await db.prepare("INSERT INTO webhooks (id, token, channel_id, manage_hash) VALUES (?, ?, ?, 'h')").bind(hid, `tok_${hid}_${"x".repeat(40)}`, `${hid}00`).run();
+    const saveAlert = forumPost({ region: "us", categoryId: 348, title: "Realms offline for repairs", text: "Emergency maintenance in progress.", topicId: 6710, postNumber: 3 });
+    world.usTracker = [...world.usTracker, saveAlert];
+    await poll(); await settle();
+    const [saveEv] = await events(`doc_key = 'post:us:${saveAlert.id}'`);
+    assert.equal(saveEv.alert_state, "sent");
+    const saved = (await db.prepare("SELECT webhook_id, message_id FROM alert_messages WHERE alert_id = ? ORDER BY webhook_id").bind(saveEv.id).all()).results;
+    assert.deepEqual(saved.map(r => r.webhook_id), ["", hid]);
+    assert.ok(saved.every(r => /^\d+$/.test(r.message_id)));
+    await db.batch([
+      db.prepare("DELETE FROM deliveries WHERE webhook_id = ?").bind(hid),
+      db.prepare("DELETE FROM webhooks WHERE id = ?").bind(hid)
+    ]);
+    ok("alert message IDs are saved for the owner's channel and each subscriber");
+  }
 
   // 4. Article page fails once → retried (not classified from its teaser), then classified in full.
   world.newsHtml += newsCard(5, "Class Tuning Incoming", "Changes arrive next week");

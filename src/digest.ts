@@ -1,7 +1,7 @@
 /** Daily digest of relevant, non-critical events. Sent by the 5-minute cron once it's due. */
 
 import {
-  BROADCAST_RETENTION_DAYS, DIGEST_HOUR, DIGEST_MAX_ITEMS, DIGEST_TIME_ZONE, DOC_RETENTION_DAYS, EVENT_RETENTION_DAYS,
+  ALERT_EDIT_HOURS, BROADCAST_RETENTION_DAYS, DIGEST_HOUR, DIGEST_MAX_ITEMS, DIGEST_TIME_ZONE, DOC_RETENTION_DAYS, EVENT_RETENTION_DAYS,
   THREAD_POST_CHARS, THREAD_PROMPT_CHARS
 } from "./config";
 import { kvGet, kvSet, placeholders } from "./db";
@@ -295,6 +295,8 @@ async function loadRows(db: D1Database, ids: string[]): Promise<DigestRow[]> {
   return rows.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
 }
 
+const RECENT_ALERT_MESSAGE = `SELECT 1 FROM alert_messages m WHERE m.alert_id = a.id AND m.created_at > datetime('now', '-${ALERT_EDIT_HOURS} hours')`;
+
 async function prune(db: D1Database): Promise<void> {
   await db.batch([
     // Finished events. Pending alerts/digest items and unclassified events are never pruned.
@@ -309,7 +311,17 @@ async function prune(db: D1Database): Promise<void> {
          AND (watch_tier = 0 OR watch_until < datetime('now'))`
     ).bind(`-${DOC_RETENTION_DAYS} days`),
     // Watched documents past their window: drop the stored text, keep the row.
-    db.prepare(`UPDATE documents SET watch_tier = 0, body = NULL WHERE watch_tier > 0 AND watch_until < datetime('now')`),
+    // An alerted post keeps its baseline while its alert can still be edited (ALERT_EDIT_HOURS; its
+    // crosspost copies count too).
+    db.prepare(
+      `UPDATE documents SET watch_tier = 0, body = NULL WHERE watch_tier > 0 AND watch_until < datetime('now')
+         AND key NOT IN (
+           SELECT a.doc_key FROM events a WHERE EXISTS (${RECENT_ALERT_MESSAGE})
+           UNION SELECT e.doc_key FROM events e JOIN events a ON a.id = e.duplicate_of WHERE EXISTS (${RECENT_ALERT_MESSAGE}))`
+    ),
+    db.prepare(`DELETE FROM alert_messages WHERE created_at < datetime('now', ?)`).bind(`-${BROADCAST_RETENTION_DAYS} days`),
+    db.prepare(`DELETE FROM corrections WHERE created_at < datetime('now', ?)`).bind(`-${BROADCAST_RETENTION_DAYS} days`),
+    db.prepare(`DELETE FROM alert_edits WHERE created_at < datetime('now', ?)`).bind(`-${BROADCAST_RETENTION_DAYS} days`),
     db.prepare(`DELETE FROM kv WHERE key LIKE 'count:%' AND updated_at < datetime('now', '-30 days')`),
     db.prepare(`DELETE FROM kv WHERE key LIKE 'digest:tldrs:%' AND updated_at < datetime('now', '-3 days')`),
     // Other servers' alerts and digests: only the last day is ever retried.

@@ -10,6 +10,7 @@ import { parseRoleInput, readOAuthWebhook, roleNoticePayload, welcomePayload, wi
 import { htmlEscape, landingPage, managePage, messagePage } from "../src/lib/pages.ts";
 import { buildDigestMessage, buildAlertPayload, cutAtSentence, shortLink, threadKey, embedTextLength, DISCORD_EMBED_TOTAL_LIMIT, DIGEST_BLUE_POST_COLOR, DIGEST_NEWS_COLOR, ALERT_COLOR, ICON_ALERT, ICON_BLUE_POST, ICON_NEWS } from "../src/lib/discord.ts";
 import { fingerprintNew, fingerprintEdit } from "../src/lib/fingerprint.ts";
+import { DiscordError } from "../src/discord.ts";
 import { initialWatchTier } from "../src/poller.ts";
 import { forumRegions, wantedNewsTitle } from "../src/sources.ts";
 import { renderItem } from "../src/llm/prompt.ts";
@@ -1214,6 +1215,14 @@ ok("geminiModels: the configured order, each model with its own settings");
   assert.doesNotMatch(messagePage("<b>", "<i>", { href: `"x`, label: "<u>" }), /<b>|<i>|<u>|href=""x"/);
   for (const html of [land, page]) assert.doesNotMatch(html, /<script/);
   ok("public pages: escaped values, no scripts, no install button when full");
+}
+
+{
+  assert.ok(new DiscordError("x", null, 404, 10008).messageGone);
+  assert.ok(!new DiscordError("x", null, 404, 10008).gone, "a deleted message isn't a deleted webhook");
+  assert.ok(new DiscordError("x", null, 404, 10015).gone);
+  assert.ok(new DiscordError("x", null, 401).gone);
+  ok("DiscordError: a deleted message is told apart from a deleted webhook");
 }
 
 console.log(`\n${n} test groups passed`);

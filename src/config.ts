@@ -134,3 +134,15 @@ export const FANOUT_MAX_ATTEMPTS = 8;
 export const BROADCAST_RETENTION_DAYS = 7;
 /** How long the "Add to Discord" round trip may take. */
 export const OAUTH_STATE_MAX_AGE_SEC = 600;
+
+// ── Alert edits (a corrected Blizzard post edits the alert it already sent) ──
+/** How long after an alert it can still be edited. */
+export const ALERT_EDIT_HOURS = 48;
+/** Watched posts with an alert are probed this often, and this many of each run's probes go to them first. */
+export const ALERT_WATCH_INTERVAL_MIN = 15;
+export const ALERT_WATCH_PROBES_PER_RUN = 4;
+/** Edit notes gathered over this window go out as one edit. */
+export const EDIT_BATCH_MIN = 10;
+export const EDIT_NOTE_CHARS = 150;
+/** Unusable model answers before a held correction is given up on. */
+export const CORRECTION_MAX_BAD_ANSWERS = 3;
