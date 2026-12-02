@@ -7,12 +7,14 @@
  *           lost or reported twice, whatever happens to classification later.
  *  deliver: (re)send a critical alert to Discord.
  *  fanout:  send an alert or digest to other servers' channels (src/fanout.ts).
+ *  edit:    edit a sent alert in every channel and post an Edit message (src/alertEdits.ts).
  */
 
 import {
   ALERT_MAX_ATTEMPTS, BODY_MAX, CROSSPOST_WINDOW_DAYS, FORUM_CONTENT_MAX, NEWS_CONTENT_MAX,
   BASELINE_MAX_FETCHES, HOTFIX_TITLE, NUDGE_AFTER_MIN, REGIONS, WATCH_MIN_NEW_CHARS, WORK_MAX_ATTEMPTS
 } from "./config";
+import { processAlertEdit } from "./alertEdits";
 import { bumpCounter } from "./db";
 import { maybeSendDigest } from "./digest";
 import { DiscordError, postDiscord } from "./discord";
@@ -38,6 +40,7 @@ export async function handleWorkBatch(batch: MessageBatch<WorkMessage>, env: Env
       const out = body.t === "fetch" ? await processFetch(env, body.key, !!body.baseline, msg.attempts)
         : body.t === "deliver" ? await processDeliver(env, body.id, msg.attempts)
         : body.t === "digest" ? await processDigest(env, body.at)
+        : body.t === "edit" ? await processAlertEdit(env, body.id, msg.attempts)
         : (await processFanout(env, body.id), {});
       if (out.retryAfterSec) msg.retry({ delaySeconds: out.retryAfterSec });
       else msg.ack();

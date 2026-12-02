@@ -24,7 +24,8 @@ const world = {
   discordFailNext: 0, discordFailStatus: 500, discordDropReplyNext: 0, discord: [], geminiCalls: [],
   // Other servers' webhooks: the id each message went to (parallel to discord), OAuth codes, deletes.
   discordTo: [], oauthCodes: {}, oauthExchanges: 0, deletedWebhooks: [], goneWebhooks: new Set(), webhookFail: {},
-  webhook429: {}, msgSeq: 0, discordSent: [], discordEdits: [], deletedMessages: new Set(), onWebhookPost: null // onWebhookPost(id): runs while a post is in flight, before Discord answers
+  webhook429: {}, msgSeq: 0, discordSent: [], discordEdits: [], deletedMessages: new Set(), onWebhookPost: null, // onWebhookPost(id): runs while a post is in flight, before Discord answers
+  heldEdits: [] // delayed "edit" work messages, held until releaseHeldEdits()
 };
 
 const siteJson = region => ({
@@ -254,10 +255,16 @@ const call = async (path, token = "secret-token") => {
 let msgSeq = 0;
 const parked = [];
 const heldClassify = []; // classify messages held back by settle({ classify: false })
+const injected = [];      // work messages the test queues itself (queueWork, releaseHeldEdits)
+const queueWork = body => injected.push({ body });
+const releaseHeldEdits = () => injected.push(...world.heldEdits.splice(0));
 async function settle({ retries = true, maxRounds = 30, classify: runClassify = true } = {}) {
   const stats = { work: 0, classify: 0, retried: 0 };
   for (let round = 0; round < maxRounds; round++) {
-    const { work, classify } = await (await fakes.fetch("http://fakes/drain")).json();
+    const drained = await (await fakes.fetch("http://fakes/drain")).json();
+    const classify = drained.classify;
+    // A delayed edit waits out its window: held until the test releases it.
+    const work = [...injected.splice(0), ...drained.work.filter(m => m.body.t === "edit" && m.delaySeconds > 0 ? !world.heldEdits.push(m) : true)];
     if (!runClassify) heldClassify.push(...classify.splice(0));
     else classify.push(...heldClassify.splice(0));
     const pending = [
@@ -644,6 +651,90 @@ try {
       db.prepare("DELETE FROM webhooks WHERE id = ?").bind(hid)
     ]);
     ok("alert message IDs are saved for the owner's channel and each subscriber");
+  }
+
+  // 3k. An alert edit, once its window ends, edits the alert in every channel it went to and posts a
+  //     linked Edit message under it.
+  {
+    const sub = "700000000000000002", gone = "700000000000000003", alertId = "post:us:edit-test@new";
+    const ownerMid = "5000001", subMid = "5000002", goneMid = "5000003";
+    const addHook = hid => db.prepare("INSERT INTO webhooks (id, token, guild_id, channel_id, manage_hash) VALUES (?, ?, ?, ?, 'h')")
+      .bind(hid, `tok_${hid}_${"x".repeat(40)}`, `9000${hid}`, `${hid}00`).run();
+    await addHook(sub);
+    await db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, content, state, relevant, critical, summary, alert_state, created_at)
+      VALUES (?, 'post:us:edit-test', 'new', 'Blue Post (US)', 'Mob health fixed', 'https://us.forums.blizzard.com/en/wow/t/t/7000/1', 'Kaivax',
+              'Murlocs in Elwynn now have 12 health.', 'done', 1, 1, 'Murloc health corrected.', 'sent', datetime('now', '-1 hour'))`).bind(alertId).run();
+    await db.prepare("INSERT INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, '', ?, '100'), (?, ?, ?, ?)")
+      .bind(alertId, ownerMid, alertId, sub, subMid, `${sub}00`).run();
+    const addEdit = (id, notes) => db.prepare("INSERT INTO alert_edits (id, alert_id, notes, due_at) VALUES (?, ?, ?, datetime('now', '-1 minute'))")
+      .bind(id, alertId, JSON.stringify(notes)).run();
+    const editRow = id => db.prepare("SELECT state, owner_state FROM alert_edits WHERE id = ?").bind(id).first();
+    const notices = () => world.discord.filter(m => m.content?.startsWith("✏️ **Edit:**"));
+
+    const id = `${alertId}|c1`;
+    await addEdit(id, ["15 → 12 health"]);
+    const edits0 = world.discordEdits.length, notices0 = notices().length;
+    queueWork({ t: "edit", id }); await settle();
+    const ownerEdit = world.discordEdits.slice(edits0).find(e => e.mid === ownerMid);
+    assert.equal(ownerEdit.hookId, "1");
+    assert.deepEqual(ownerEdit.body.allowed_mentions, { parse: [] });
+    assert.equal(ownerEdit.body.content, undefined, "the role mention isn't touched");
+    assert.equal(ownerEdit.body.embeds[0].title, "Mob health fixed");
+    const subEdit = world.discordEdits.slice(edits0).find(e => e.mid === subMid);
+    assert.equal(subEdit.hookId, sub);
+    assert.equal(subEdit.body.content, undefined);
+    const posted = notices().slice(notices0);
+    assert.equal(posted.length, 2, "one in each channel");
+    assert.ok(posted.every(n => n.content.includes("15 → 12 health") && n.allowed_mentions?.parse?.length === 0));
+    assert.ok(posted.some(n => n.content.includes(`https://discord.com/channels/90001/100/${ownerMid}`)));
+    assert.ok(posted.some(n => n.content.includes(`https://discord.com/channels/9000${sub}/${sub}00/${subMid}`)));
+    assert.deepEqual(await editRow(id), { state: "sent", owner_state: "sent" });
+    assert.equal((await db.prepare("SELECT state FROM deliveries WHERE broadcast_id = ? AND webhook_id = ?").bind(`edit:${id}`, sub).first()).state, "sent");
+    assert.equal((await db.prepare("SELECT value FROM kv WHERE key = 'owner:guild:1'").first())?.value, "90001");
+
+    // The owner's channel failing for good doesn't stop the subscriber's edit (frozen and fanned out
+    // first). A subscriber that deleted its alert: that delivery fails; the webhook stays, last_error untouched.
+    await addHook(gone);
+    await db.prepare("INSERT INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, ?, ?, ?)").bind(alertId, gone, goneMid, `${gone}00`).run();
+    world.deletedMessages.add(goneMid);
+    world.webhookFail["1"] = 99;
+    const id2 = `${alertId}|c2`;
+    await addEdit(id2, ["Now 10 health"]);
+    const notices1 = notices().length;
+    queueWork({ t: "edit", id: id2 }); await settle();
+    world.webhookFail["1"] = 0;
+    assert.equal((await editRow(id2)).owner_state, "failed");
+    assert.equal((await db.prepare("SELECT attempts FROM alert_edits WHERE id = ?").bind(id2).first()).attempts, 8);
+    assert.deepEqual(notices().slice(notices1).map(n => n.content.includes(subMid)), [true], "only the subscriber's Edit message");
+    const goneDelivery = await db.prepare("SELECT state, last_error FROM deliveries WHERE broadcast_id = ? AND webhook_id = ?").bind(`edit:${id2}`, gone).first();
+    assert.deepEqual(goneDelivery, { state: "failed", last_error: "message deleted" });
+    const goneHook = await db.prepare("SELECT last_error FROM webhooks WHERE id = ?").bind(gone).first();
+    assert.ok(goneHook, "the webhook stays");
+    assert.equal(goneHook.last_error, null);
+
+    // An edit whose window hasn't ended waits for it; the sweeper queues it once it's due.
+    world.deletedMessages.delete(goneMid);
+    const id3 = `${alertId}|c3`;
+    await db.prepare("INSERT INTO alert_edits (id, alert_id, notes, due_at) VALUES (?, ?, '[\"Now 9 health\"]', datetime('now', '+5 minutes'))").bind(id3, alertId).run();
+    queueWork({ t: "edit", id: id3 });
+    assert.equal((await settle({ retries: false })).retried, 1, "not due yet: retried later");
+    assert.equal((await editRow(id3)).state, "pending");
+    parked.splice(0);
+    await db.prepare("UPDATE alert_edits SET due_at = datetime('now', '-1 minute') WHERE id = ?").bind(id3).run();
+    const notices2 = notices().length;
+    await poll(); await settle();
+    assert.deepEqual(await editRow(id3), { state: "sent", owner_state: "sent" });
+    assert.equal(notices().length, notices2 + 3, "owner and both subscribers");
+
+    await db.batch([
+      db.prepare("DELETE FROM deliveries WHERE webhook_id IN (?, ?)").bind(sub, gone),
+      db.prepare("DELETE FROM broadcasts WHERE id IN (?, ?)").bind(`edit:${id}`, `edit:${id2}`),
+      db.prepare("DELETE FROM webhooks WHERE id IN (?, ?)").bind(sub, gone),
+      db.prepare("DELETE FROM alert_messages WHERE alert_id = ?").bind(alertId),
+      db.prepare("DELETE FROM alert_edits WHERE alert_id = ?").bind(alertId),
+      db.prepare("DELETE FROM events WHERE id = ?").bind(alertId)
+    ]);
+    ok("an alert edit updates every channel's message and posts one Edit message each");
   }
 
   // 4. Article page fails once → retried (not classified from its teaser), then classified in full.

@@ -11,13 +11,13 @@
 
 import { FANOUT_LEASE_MIN, FANOUT_MAX_ATTEMPTS, FANOUT_PER_MESSAGE, NUDGE_AFTER_MIN } from "./config";
 import { bumpCounter, placeholders } from "./db";
-import { DiscordError, postDiscord } from "./discord";
+import { DiscordError, editDiscordMessage, postDiscord } from "./discord";
 import { errMessage } from "./http";
-import { webhookUrl, withRole } from "./lib/discord";
+import { editNoticePayload, messageLink, webhookUrl, withRole } from "./lib/discord";
 import { clip } from "./lib/text";
 import type { Env } from "./types";
 
-export type BroadcastKind = "alert" | "digest";
+export type BroadcastKind = "alert" | "digest" | "edit";
 
 /**
  * Statements that store a broadcast and a pending delivery for every subscribed channel; nothing
@@ -49,7 +49,10 @@ export async function startFanout(env: Env, ids: string[]): Promise<void> {
   catch (err) { console.warn(`Fanout enqueue failed for ${ids.join(", ")}; sweeper will retry:`, errMessage(err)); }
 }
 
-interface Claimed { webhook_id: string; token: string; role_id: string | null; attempts: number }
+interface Claimed {
+  webhook_id: string; token: string; role_id: string | null; guild_id: string | null; attempts: number;
+  message_id: string | null; channel_id: string | null;   // an edit: where that channel's alert is
+}
 
 /** Posts one broadcast to up to FANOUT_PER_MESSAGE channels, then queues the next part if any remain. */
 export async function processFanout(env: Env, id: string): Promise<void> {
@@ -66,11 +69,16 @@ export async function processFanout(env: Env, id: string): Promise<void> {
          SELECT d.rowid FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id
          WHERE d.broadcast_id = ?2 AND d.state = 'pending'
            AND (d.claimed_at IS NULL OR d.claimed_at < datetime('now', ?3))
-         ORDER BY d.created_at LIMIT ?4)`
+         -- An edit is two requests per channel (edit the alert, post the Edit message).
+         ORDER BY d.created_at LIMIT CASE WHEN (SELECT kind FROM broadcasts WHERE id = ?2) = 'edit' THEN ?4 / 2 ELSE ?4 END)`
     ).bind(claim, id, `-${FANOUT_LEASE_MIN} minutes`, FANOUT_PER_MESSAGE),
     db.prepare(
-      `SELECT d.webhook_id, d.attempts, w.token, w.role_id FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id WHERE d.claim = ?`
-    ).bind(claim),
+      `SELECT d.webhook_id, d.attempts, w.token, w.role_id, w.guild_id, m.message_id, m.channel_id
+       FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id
+       LEFT JOIN alert_messages m ON m.webhook_id = d.webhook_id
+         AND m.alert_id = (SELECT json_extract(payload, '$.alertId') FROM broadcasts WHERE id = ?2)
+       WHERE d.claim = ?1`
+    ).bind(claim, id),
     db.prepare("SELECT kind, payload FROM broadcasts WHERE id = ?").bind(id),
     db.prepare("UPDATE broadcasts SET nudged_at = datetime('now') WHERE id = ?").bind(id)
   ]);
@@ -80,9 +88,19 @@ export async function processFanout(env: Env, id: string): Promise<void> {
   if (!rows.length) return;
 
   const payload = JSON.parse(broadcast.payload) as Record<string, unknown>;
-  const outcomes = await Promise.allSettled(rows.map(r =>
+  const isEdit = broadcast.kind === "edit";
+  const send = async (r: Claimed): Promise<{ id: string; channelId: string } | null> => {
+    const url = webhookUrl(r.webhook_id, r.token);
     // No inline waits: a rate-limited channel is retried by a later message instead.
-    postDiscord(webhookUrl(r.webhook_id, r.token), broadcast.kind === "alert" ? withRole(payload, r.role_id) : withRole(payload, null), 0, { wait: broadcast.kind === "alert" })));
+    if (!isEdit) return postDiscord(url, withRole(payload, broadcast.kind === "alert" ? r.role_id : null), 0, { wait: broadcast.kind === "alert" });
+    if (!r.message_id) return null; // marked failed below
+    const edit = payload as { alert: Record<string, unknown>; title: string; notes: string[] };
+    await editDiscordMessage(url, r.message_id, edit.alert);
+    const link = r.guild_id && r.channel_id ? messageLink(r.guild_id, r.channel_id, r.message_id) : null;
+    await postDiscord(url, editNoticePayload(edit.title, link, edit.notes), 0);
+    return null;
+  };
+  const outcomes = await Promise.allSettled(rows.map(send));
 
   const stmts: D1PreparedStatement[] = [];
   const sent: string[] = [];
@@ -92,6 +110,7 @@ export async function processFanout(env: Env, id: string): Promise<void> {
       .bind(state, error && clip(error, 300), id, r.webhook_id, claim));
   outcomes.forEach((o, i) => {
     const r = rows[i];
+    if (isEdit && !r.message_id) { setState(r, "failed", "no message"); return; }
     if (o.status === "fulfilled") {
       sent.push(r.webhook_id);
       if (o.value) stmts.push(db.prepare("INSERT OR REPLACE INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, ?, ?, ?)").bind(id, r.webhook_id, o.value.id, o.value.channelId));
@@ -99,6 +118,8 @@ export async function processFanout(env: Env, id: string): Promise<void> {
     }
     const err = o.reason;
     const msg = errMessage(err);
+    // The channel deleted its alert: nothing to edit there. The webhook itself is fine.
+    if (isEdit && err instanceof DiscordError && err.messageGone) { setState(r, "failed", "message deleted"); return; }
     if (err instanceof DiscordError && err.gone) {
       // The server removed the webhook: forget the channel.
       console.log(`Webhook ${r.webhook_id} is gone (${err.status}); removing that channel`);

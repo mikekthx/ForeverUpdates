@@ -4,7 +4,7 @@
  * work (full-text fetches, diffs, model calls) to queue consumers, each with its own CPU budget.
  */
 
-import { HOTFIX_TITLE, NUDGE_AFTER_MIN, NUDGE_PER_RUN, RECOVERY_MAX_FETCHES, OPERATIONAL_TITLE, REGIONS, WATCH_PROBES_PER_RUN, WATCH_TIERS } from "./config";
+import { FANOUT_LEASE_MIN, HOTFIX_TITLE, NUDGE_AFTER_MIN, NUDGE_PER_RUN, RECOVERY_MAX_FETCHES, OPERATIONAL_TITLE, REGIONS, WATCH_PROBES_PER_RUN, WATCH_TIERS } from "./config";
 import { kvGetMany, kvSet, placeholders, sqlTime } from "./db";
 import { staleBroadcastsStmt } from "./fanout";
 import { recordHealth } from "./health";
@@ -179,7 +179,7 @@ async function probeWatched(db: D1Database): Promise<{ checked: number; changed:
 
 async function collectNudges(db: D1Database): Promise<{ work: WorkMessage[]; classify: string[] }> {
   const stale = `datetime('now', '-${NUDGE_AFTER_MIN} minutes')`;
-  const [docs, events, alerts, broadcasts] = await db.batch<any>([
+  const [docs, events, alerts, broadcasts, edits] = await db.batch<any>([
     db.prepare(
       `SELECT key, status FROM documents
        WHERE (status = 'new'
@@ -196,12 +196,20 @@ async function collectNudges(db: D1Database): Promise<{ work: WorkMessage[]; cla
        WHERE alert_state = 'pending' AND created_at > datetime('now', '-1 day')
          AND (nudged_at IS NULL OR nudged_at < ${stale})
        LIMIT ?`).bind(NUDGE_PER_RUN),
-    staleBroadcastsStmt(db, NUDGE_PER_RUN)
+    staleBroadcastsStmt(db, NUDGE_PER_RUN),
+    db.prepare(
+      `SELECT id FROM alert_edits
+       WHERE ((state = 'pending' AND due_at <= datetime('now'))
+              OR (state = 'sending' AND claimed_at < datetime('now', '-${FANOUT_LEASE_MIN} minutes'))
+              OR (owner_state = 'pending' AND state = 'sending'))
+         AND (nudged_at IS NULL OR nudged_at < ${stale})
+       LIMIT ?`).bind(NUDGE_PER_RUN)
   ]);
   const work: WorkMessage[] = [
     ...(docs.results ?? []).map((r: any) => ({ t: "fetch" as const, key: r.key, baseline: r.status === "seeded" || undefined })),
     ...(alerts.results ?? []).map((r: any) => ({ t: "deliver" as const, id: r.id })),
-    ...(broadcasts.results ?? []).map((r: any) => ({ t: "fanout" as const, id: r.id }))
+    ...(broadcasts.results ?? []).map((r: any) => ({ t: "fanout" as const, id: r.id })),
+    ...(edits.results ?? []).map((r: any) => ({ t: "edit" as const, id: r.id }))
   ];
   const classify = (events.results ?? []).map((r: any) => r.id as string);
 
@@ -212,6 +220,8 @@ async function collectNudges(db: D1Database): Promise<{ work: WorkMessage[]; cla
   if (eventIds.length) marks.push(db.prepare(`UPDATE events SET nudged_at = datetime('now') WHERE id IN (${placeholders(eventIds.length)})`).bind(...eventIds));
   const broadcastIds = (broadcasts.results ?? []).map((r: any) => r.id);
   if (broadcastIds.length) marks.push(db.prepare(`UPDATE broadcasts SET nudged_at = datetime('now') WHERE id IN (${placeholders(broadcastIds.length)})`).bind(...broadcastIds));
+  const editIds = (edits.results ?? []).map((r: any) => r.id);
+  if (editIds.length) marks.push(db.prepare(`UPDATE alert_edits SET nudged_at = datetime('now') WHERE id IN (${placeholders(editIds.length)})`).bind(...editIds));
   if (marks.length) await db.batch(marks);
   return { work, classify };
 }
