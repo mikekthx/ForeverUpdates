@@ -12,3 +12,6 @@ CLAUDE.md
 
 # Local only: personal Claude Code settings.
 .claude/settings.local.json
+
+# Local only: implementation plans and design specs.
+docs/
