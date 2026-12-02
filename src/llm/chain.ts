@@ -61,6 +61,20 @@ export function pauseMinutes(err: unknown): number {
     : 0;
 }
 
+/**
+ * Pauses a Gemini model after a failed call; returns when it can be called again (ms), 0 if not paused.
+ * Overloaded again just after a pause (prevUntil, ms or NaN) is a longer outage, so the longer pause
+ * (fewer failed calls using quota). 0 minutes: not a passing condition (a bad request, say).
+ */
+async function pauseModel(db: D1Database, model: string, err: unknown, prevUntil: number): Promise<number> {
+  const again = err instanceof LlmError && err.kind === "overloaded" && Date.now() - prevUntil < 15 * 60_000;
+  const min = again ? LLM_PAUSE_OVERLOAD_REPEAT_MIN : pauseMinutes(err);
+  if (min <= 0) return 0;
+  const until = Date.now() + min * 60_000;
+  await kvSet(db, geminiPauseKey(model), new Date(until).toISOString());
+  return until;
+}
+
 async function pause(db: D1Database, key: string, err: unknown): Promise<void> {
   const min = pauseMinutes(err);
   if (min > 0) await kvSet(db, key, new Date(Date.now() + min * 60_000).toISOString());
@@ -138,15 +152,8 @@ export async function classifyItems(env: Env, items: PromptItem[], waitUntil: nu
         errors.push(err instanceof Error ? err.message : String(err));
         // Failed calls count against the daily quota too (503s included), so count them.
         await bumpCounter(env.DB, `failed:${model}`);
-        // Overloaded again just after a pause: a longer outage, so the longer pause (fewer failed calls
-        // using quota). 0 minutes: not a passing condition (a bad request, say), so no wait for it.
-        const prevUntil = Date.parse(kv.get(geminiPauseKey(model))?.value ?? "");
-        const again = err instanceof LlmError && err.kind === "overloaded" && Date.now() - prevUntil < 15 * 60_000;
-        const min = again ? LLM_PAUSE_OVERLOAD_REPEAT_MIN : pauseMinutes(err);
-        if (min > 0) {
-          await kvSet(env.DB, geminiPauseKey(model), new Date(Date.now() + min * 60_000).toISOString());
-          geminiBackAt = Math.min(geminiBackAt, Date.now() + min * 60_000);
-        }
+        const backAt = await pauseModel(env.DB, model, err, Date.parse(kv.get(geminiPauseKey(model))?.value ?? ""));
+        if (backAt) geminiBackAt = Math.min(geminiBackAt, backAt);
       }
     }
     if (!geminiAnswered) items.forEach((_, i) => { if (geminiBackAt <= (waitUntil[i] ?? 0)) waiting.add(i); });
@@ -194,12 +201,8 @@ export async function judgeCorrection(env: Env, input: CorrectionInput):
     } catch (err) {
       await bumpCounter(env.DB, `failed:${model}`);
       if (err instanceof LlmError && err.kind === "other") bad++;
-      const again = err instanceof LlmError && err.kind === "overloaded" && Date.now() - until < 15 * 60_000;
-      const min = again ? LLM_PAUSE_OVERLOAD_REPEAT_MIN : pauseMinutes(err);
-      if (min > 0) {
-        await kvSet(env.DB, geminiPauseKey(model), new Date(Date.now() + min * 60_000).toISOString());
-        backAt = Math.min(backAt, Date.now() + min * 60_000);
-      }
+      const pausedUntil = await pauseModel(env.DB, model, err, until);
+      if (pausedUntil) backAt = Math.min(backAt, pausedUntil);
     }
   }
   const retryAfterSec = backAt === Infinity ? 300

@@ -18,8 +18,9 @@ import { forumRegions, wantedNewsTitle } from "../src/sources.ts";
 import { renderItem, renderCorrection } from "../src/llm/prompt.ts";
 import { classifyWithGemini, judgeCorrectionWithGemini, thinkingLevel } from "../src/llm/gemini.ts";
 import { LlmError } from "../src/llm/errors.ts";
-import { geminiModels } from "../src/llm/chain.ts";
+import { geminiModels, judgeCorrection } from "../src/llm/chain.ts";
 import { getHtml } from "../src/http.ts";
+import { NUDGE_AFTER_MIN } from "../src/config.ts";
 
 let n = 0; const ok = (name: string) => { n++; console.log("  ✓", name); };
 
@@ -1117,6 +1118,56 @@ ok("classifyWithGemini: overloads and timeouts (anywhere in the request) pause t
     await assert.rejects(judgeCorrectionWithGemini(input, "key", "m", 5000, "low"), LlmError);
   } finally { globalThis.fetch = realFetch; }
   ok("judgeCorrectionWithGemini: indexed, escaped request; a malformed answer is an LlmError");
+}
+
+// judgeCorrection: model order, pauses, the retry clamp and badAnswer (in-memory kv table, stubbed fetch).
+{
+  const input: CorrectionInput = { title: "T", newTitle: null, removed: [{ line: "- a 15", section: "" }], added: [{ line: "- a 12", section: "" }], alerts: [] };
+  const good = { corrected: [{ from: 0, to: 0 }], deleted: [], new_notes: [], ignored: [], title_is_correction: false, alerts: [] };
+  const kv = new Map<string, string>();
+  const db = { prepare: (sql: string) => ({ bind: (...a: any[]) => ({
+    all: async () => ({ results: a.filter(k => kv.has(k)).map(k => ({ key: k, value: kv.get(k), updated_at: "" })) }),
+    run: async () => { if (/INSERT INTO kv/.test(sql)) kv.set(a[0], a[1]); return {}; }
+  }) }) } as unknown as D1Database;
+  const env = { DB: db, GEMINI_API_KEY: "k", GEMINI_MODEL: "m1", GEMINI_BACKUP_MODEL: "m2" } as any;
+  const calls: string[] = [];
+  const serve = (status: Record<string, number>) => { calls.length = 0; globalThis.fetch = (async (u: string) => {
+    const m = /models\/([^:]+):/.exec(u)![1]; calls.push(m);
+    return (status[m] ?? 200) === 200
+      ? new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(good) }] } }] }), { status: 200 })
+      : new Response("x", { status: status[m] });
+  }) as typeof fetch; };
+  const soonest = (r: any) => r.retryAfterSec as number;
+  try {
+    assert.deepEqual(await judgeCorrection({ ...env, GEMINI_API_KEY: "" }, input), { retryAfterSec: 300, badAnswer: true });
+
+    serve({}); let r: any = await judgeCorrection(env, input);
+    assert.equal(r.by, "gemini"); assert.deepEqual(calls, ["m1"]);
+
+    serve({ m1: 400, m2: 400 }); r = await judgeCorrection(env, input);
+    assert.deepEqual(r, { retryAfterSec: 300, badAnswer: true }, "bad answers pause nothing: 300 s, bad");
+
+    serve({ m1: 400, m2: 503 }); r = await judgeCorrection(env, input);
+    assert.equal(r.badAnswer, false, "a mix of bad and transient failures is not a bad answer");
+    assert.ok(soonest(r) >= 180 && soonest(r) <= 190, `overload pause (3 min) + 5 s, got ${soonest(r)}`);
+    assert.ok(kv.has("pause:gemini:m2") && !kv.has("pause:gemini:m1"));
+
+    serve({}); r = await judgeCorrection(env, input);
+    assert.equal(r.by, "gemini", "a paused backup is skipped"); assert.deepEqual(calls, ["m1"]);
+
+    kv.clear(); kv.set("pause:gemini:m1", new Date(Date.now() + 10_000).toISOString()); kv.set("pause:gemini:m2", new Date(Date.now() + 7_200_000).toISOString());
+    serve({}); r = await judgeCorrection(env, input);
+    assert.deepEqual(calls, [], "all paused: no calls"); assert.equal(soonest(r), 60, "at least 60 s"); assert.equal(r.badAnswer, false);
+    kv.set("pause:gemini:m1", new Date(Date.now() + 7_200_000).toISOString());
+    r = await judgeCorrection(env, input);
+    assert.equal(soonest(r), (NUDGE_AFTER_MIN - 5) * 60, "capped below the sweeper's nudge");
+
+    kv.clear(); serve({ m1: 503, m2: 200 }); r = await judgeCorrection(env, input);
+    assert.equal(r.by, "gemini-backup");
+    kv.set("pause:gemini:m1", new Date(Date.now() - 60_000).toISOString()); serve({ m1: 503, m2: 503 }); await judgeCorrection(env, input);
+    assert.ok(Date.parse(kv.get("pause:gemini:m1")!) - Date.now() > 9 * 60_000, "overloaded again just after a pause: the longer pause");
+  } finally { globalThis.fetch = realFetch; }
+  ok("judgeCorrection: order, pauses, retry clamp, badAnswer, no key");
 }
 
 // getHtml: a renamed news article's old URL is a 307 without Location; the new path is in the page
