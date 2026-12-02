@@ -77,11 +77,9 @@ function defaultCorrectionJudge({ newTitle, removed, added, alerts }) {
   });
   const date = newTitle?.match(/[A-Z][a-z]+ \d{1,2}, \d{4}/)?.[0];
   const first = corrected[0];
-  // As the prompt says: a dated section going away (its date line removed) is rotation, not deletion.
-  const rotated = removed.some(l => /^\W*[A-Z][a-z]+ \d{1,2}, \d{4}\W*$/.test(l));
   return {
     corrected,
-    deleted: rotated ? [] : removed.map((_, i) => i).filter(i => !corrected.some(c => c.from === i)),
+    deleted: removed.map((_, i) => i).filter(i => !corrected.some(c => c.from === i)),
     new_notes: added.map((_, i) => i).filter(i => !usedAdded.has(i)),
     ignored: [],
     title_is_correction: !!date && !!alerts[0]?.shown.includes(date),
@@ -1406,7 +1404,8 @@ try {
         assert.equal((await corrOf(art)).length, 0);
       } else {
         // The default judge pairs "**December 1, 2026**" with "**December 2, 2026**" (equal but for
-        // digits): another day's date is never a correction, so yesterday's alert is left alone.
+        // digits) and deletes yesterday's unpaired lines: another day's date is never a correction and
+        // a rotated-out day is never deleted, so yesterday's alert is left alone.
         const yesterday = await events(`doc_key = '${art}' AND kind = 'new'`);
         await rotate(); await settle({ maxRounds: 1 }); // fetched and held; its correct job is kept back
         const drained = await (await fakes.fetch("http://fakes/drain")).json();

@@ -2,7 +2,7 @@
 
 import { EDIT_NOTE_CHARS } from "../config";
 import { type ChangedLine, isHeaderLine, normLine, updateFocus } from "./diff";
-import { dateHeading } from "./forum";
+import { dateHeading, titleDateMs } from "./forum";
 import { clip } from "./text";
 
 export interface CorrectionInput {
@@ -41,7 +41,11 @@ export function sanitizeVerdict(raw: unknown, input: CorrectionInput): Correctio
     usedRemoved.add(from); usedAdded.add(to);
     corrected.push({ from, to });
   }
-  const deleted = take(r.deleted as unknown[], usedRemoved, input.removed.length);
+  // Rotation isn't deletion: a removed date heading, with a later one added, is an older day's notes
+  // going away. None of that day's lines (nor its heading) is deleted from the alerts.
+  const newestDay = Math.max(...input.added.map(c => titleDateMs(dateHeading(c.line))).filter(Number.isFinite));
+  const rotatedDays = new Set(input.removed.map(c => dateHeading(c.line)).filter(d => d && titleDateMs(d) < newestDay));
+  const deleted = take(r.deleted as unknown[], usedRemoved, input.removed.length).filter(i => !rotatedDays.has(input.removed[i].day));
   const newNotes = take(r.new_notes as unknown[], usedAdded, input.added.length);
   const ignored = take(r.ignored as unknown[], usedAdded, input.added.length);
   input.added.forEach((_, i) => { if (!usedAdded.has(i)) newNotes.push(i); });

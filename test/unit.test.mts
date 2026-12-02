@@ -1361,7 +1361,17 @@ ok("geminiModels: the configured order, each model with its own settings");
   const undated = [{ line: "- a 5", section: "", day: "" }], dated = [{ line: "- a 6", section: "", day: "December 2, 2026" }];
   assert.deepEqual(pairs([{ from: 0, to: 0 }], { ...input, removed: undated, added: dated }).corrected, [{ from: 0, to: 0 }], "an undated line isn't another day's");
   assert.ok(renderCorrection(input).includes('<line idx="0" section="" day="December 1, 2026">**December 1, 2026**</line>'));
-  ok("a date line, or lines from different days, are never paired as a correction");
+  // Rotation: a verdict deleting everything unpaired deletes nothing of the older day.
+  const deleteAll = (inp: CorrectionInput) => sanitizeVerdict({ corrected: [], deleted: inp.removed.map((_, i) => i),
+    new_notes: inp.added.map((_, i) => i), ignored: [], title_is_correction: false, alerts: [] }, inp)!.deleted;
+  const rotation = (from: string, to: string): CorrectionInput => ({ ...input, ...lineChanges(from, to) });
+  const dec1 = "**December 1, 2026**\n- Realms restart after 5 minutes.\n- Fixed a crash in Ashenvale.";
+  const dec2 = "**December 2, 2026**\n- Fixed mail arriving late.\n- Fixed quest givers missing.";
+  assert.equal(rotation(dec1, dec2).removed.length, 3);
+  assert.deepEqual(deleteAll(rotation(dec1, dec2)), [], "the older day rotating out isn't deleted, heading included");
+  assert.deepEqual(deleteAll(rotation(dec1, "**December 1, 2026**\n- Realms restart after 5 minutes.")), [0], "a line removed from a day still there is deleted");
+  assert.deepEqual(deleteAll(rotation(dec2, dec1)), [0, 1, 2], "a date moved earlier isn't rotation");
+  ok("a date line, or lines from different days, are never paired as a correction; a rotated-out day is never deleted");
 }
 
 // A fix repeated under two classes: the copy in the section that changed is the one reported and corrected.
