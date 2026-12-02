@@ -1031,6 +1031,55 @@ try {
       ok("a corrected thread title retitles the alert and the document");
     }
 
+    // (j) Gemini down: change A is pending, and a newer change B with an urgent line waits behind it.
+    //     B goes out after GEMINI_WAIT_MIN, all lines marked; once Gemini is back, A then B correct the alert.
+    {
+      const alert = await seedAlert(), { alertId } = alert;
+      const a = await seedHeld(alert, { minutesAgo: 20 });
+      const b = await seedHeld(alert, { removed: [rested], added: [restedFixed, urgentLine] });
+      world.geminiMode = "overloaded";
+      const alerts0 = alerts().length;
+      queueWork({ t: "correct", id: a }); queueWork({ t: "correct", id: b }); await settle({ retries: false });
+      parked.splice(0);
+      assert.equal((await ev(b)).state, "held", "B waits for Gemini first");
+      await db.prepare("UPDATE corrections SET created_at = datetime('now', '-11 minutes') WHERE event_id = ?").bind(b).run();
+      queueWork({ t: "correct", id: b }); await settle({ retries: false });
+      assert.deepEqual(parked.splice(0).map(p => p.body), [{ t: "correct", id: b }], "B's correction still waits for A");
+      const held = await ev(b);
+      assert.equal(newLines(held.content).length, 2, "every added line stays marked");
+      assert.equal(held.alert_state, "sent");
+      assert.equal(alerts().length, alerts0 + 1, "the urgent line alerts after the wait");
+      assert.equal(alerts().at(-1).embeds[0].title, `${TITLE} (updated)`);
+      queueWork({ t: "correct", id: b }); await settle({ retries: false });
+      parked.splice(0);
+      assert.equal(alerts().length, alerts0 + 1, "released once");
+      world.geminiMode = "ok";
+      await db.prepare("DELETE FROM kv WHERE key LIKE 'pause:%'").run();
+      await db.prepare("UPDATE corrections SET nudged_at = datetime('now', '-21 minutes') WHERE event_id IN (?, ?)").bind(a, b).run();
+      await poll(); await settle();
+      assert.deepEqual([(await corr(a)).state, (await corr(b)).state], ["done", "done"]);
+      const content = (await ev(alertId)).content;
+      assert.ok(content.includes("12 health") && content.includes("10% faster"));
+      assert.deepEqual(JSON.parse((await editsOf(alertId))[0].notes), [`${wrong} → ${right}`, `${rested} → ${restedFixed}`], "in order");
+      assert.equal((await ev(b)).content, held.content, "the (updated) alert isn't corrected");
+      assert.equal((await editsOf(b)).length, 0);
+      world.heldEdits.splice(0);
+      ok("Gemini down: an urgent change waiting behind another goes out after the wait; both correct in order later");
+    }
+
+    // (k) No alert left to correct (past 48 hours), with an urgent new line: it alerts as before.
+    {
+      const alert = await seedAlert({ deliveredHoursAgo: 49 });
+      const heldId = await seedHeld(alert, { added: [right, urgentLine] });
+      const alerts0 = alerts().length;
+      queueWork({ t: "correct", id: heldId }); await settle();
+      assert.equal((await corr(heldId)).state, "expired");
+      const held = await ev(heldId);
+      assert.deepEqual([held.state, held.alert_state, newLines(held.content).length], ["done", "sent", 2]);
+      assert.equal(alerts().length, alerts0 + 1);
+      ok("a change with an urgent line and no alert left to correct is released and alerts");
+    }
+
     await db.batch(["documents", "corrections"].map(t => db.prepare(`DELETE FROM ${t} WHERE ${t === "documents" ? "key" : "doc_key"} LIKE 'post:us:corr-%'`))
       .concat(["alert_messages", "alert_edits"].map(t => db.prepare(`DELETE FROM ${t} WHERE alert_id LIKE 'post:us:corr-%'`)),
         db.prepare("DELETE FROM events WHERE doc_key LIKE 'post:us:corr-%'")));

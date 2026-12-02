@@ -5,10 +5,11 @@
  * marked [NEW] alone, as an "(updated)" item. One document's changes run oldest first.
  */
 
-import { CORRECTION_MAX_BAD_ANSWERS, EDIT_BATCH_MIN, FANOUT_LEASE_MIN, WATCH_MIN_NEW_CHARS } from "./config";
+import { CORRECTION_MAX_BAD_ANSWERS, EDIT_BATCH_MIN, FANOUT_LEASE_MIN, GEMINI_WAIT_MIN, WATCH_MIN_NEW_CHARS } from "./config";
 import { RECENT_ALERT } from "./db";
 import { errMessage } from "./http";
 import { type CorrectionInput, applyCorrections, remarkNewNotes, retitle, shownText } from "./lib/corrections";
+import type { ChangedLine } from "./lib/diff";
 import { buildAlertPayload } from "./lib/discord";
 import { fingerprintEdit } from "./lib/fingerprint";
 import { stripMarkdown } from "./lib/markdown";
@@ -17,7 +18,7 @@ import type { Env } from "./types";
 
 interface CorrectionRow {
   doc_key: string; added: string; removed: string; old_title: string | null; new_title: string | null; state: string;
-  attempts: number; waiting: number; doc_title: string; event_content: string; event_created: string;
+  attempts: number; waiting: number; waited: number; doc_title: string; event_content: string; event_created: string; event_state: string;
 }
 interface AlertRow { id: string; source: string; title: string; url: string; content: string; summary: string | null; created_at: string }
 
@@ -25,7 +26,7 @@ type Guard = { sql: string; binds: unknown[] };
 const ALWAYS: Guard = { sql: "1", binds: [] };
 const changed = (r: D1Result | undefined) => (r?.meta?.changes ?? 0) > 0;
 
-export async function processCorrect(env: Env, eventId: string, attempts: number): Promise<{ retryAfterSec?: number }> {
+export async function processCorrect(env: Env, eventId: string, _attempts: number): Promise<{ retryAfterSec?: number }> {
   const db = env.DB;
   // 1. Claim, unless an older change to the same document is still pending (A → B → C, in order).
   const [claim, rowRes] = await db.batch<any>([
@@ -35,14 +36,14 @@ export async function processCorrect(env: Env, eventId: string, attempts: number
          AND NOT EXISTS (SELECT 1 FROM corrections o WHERE o.doc_key = corrections.doc_key AND o.state = 'pending' AND o.created_at < corrections.created_at)`
     ).bind(eventId, `-${FANOUT_LEASE_MIN} minutes`),
     db.prepare(
-      `SELECT c.*, COALESCE(d.title, e.title) AS doc_title, e.content AS event_content, e.created_at AS event_created,
-         EXISTS (SELECT 1 FROM corrections o WHERE o.doc_key = c.doc_key AND o.state = 'pending' AND o.created_at < c.created_at) AS waiting
+      `SELECT c.*, COALESCE(d.title, e.title) AS doc_title, e.content AS event_content, e.created_at AS event_created, e.state AS event_state,
+         EXISTS (SELECT 1 FROM corrections o WHERE o.doc_key = c.doc_key AND o.state = 'pending' AND o.created_at < c.created_at) AS waiting,
+         c.created_at < datetime('now', ?) AS waited
        FROM corrections c JOIN events e ON e.id = c.event_id LEFT JOIN documents d ON d.key = c.doc_key
        WHERE c.event_id = ?`
-    ).bind(eventId)
+    ).bind(`-${GEMINI_WAIT_MIN} minutes`, eventId)
   ]);
   const row = rowRes.results?.[0] as CorrectionRow | undefined;
-  if (!changed(claim) || !row) return row?.state === "pending" && row.waiting ? { retryAfterSec: 60 } : {};
 
   // 7. The held event: closed (no new notes) or released to classify. Each only while still held
   // (and while `guard`, an SQL condition with its bound values, holds).
@@ -54,6 +55,21 @@ export async function processCorrect(env: Env, eventId: string, attempts: number
      WHERE id = ? AND state = 'held' AND (${guard.sql})`
   ).bind(content, fingerprint, eventId, ...guard.binds);
   const expire = db.prepare("UPDATE corrections SET state = 'expired', claimed_at = NULL WHERE event_id = ?").bind(eventId);
+  // An urgent-looking added line is never lost or held for long: without a verdict the event goes
+  // out with every added line marked, as before corrections existed.
+  const urgent = !!row && (JSON.parse(row.added) as ChangedLine[]).some(c => stripMarkdown(c.line).length >= WATCH_MIN_NEW_CHARS);
+  const releaseOrClose = async (...also: D1PreparedStatement[]) => {
+    const out = await db.batch([...also, urgent ? release() : close()]);
+    if (urgent && changed(out.at(-1))) await queueClassify(env, eventId);
+  };
+
+  if (!changed(claim) || !row) {
+    if (row?.state !== "pending" || !row.waiting) return {};
+    // Waiting behind an older change to the document (Gemini down): an urgent-looking line goes out
+    // once it has waited GEMINI_WAIT_MIN, as classify waits for Gemini; the correction runs later, in order.
+    if (urgent && row.waited && row.event_state === "held") await releaseOrClose();
+    return { retryAfterSec: 60 };
+  }
 
   // 2-3. The alerts it can correct: recent alerts of this document or of the crossposts it copies.
   const { results } = await db.prepare(
@@ -63,7 +79,7 @@ export async function processCorrect(env: Env, eventId: string, attempts: number
      ORDER BY a.created_at, a.id`
   ).bind(eventId, row.event_created, row.doc_key).all<AlertRow>();
   const alerts = results ?? [];
-  if (!alerts.length) { await db.batch([expire, close()]); return {}; }
+  if (!alerts.length) { await releaseOrClose(expire); return {}; }
 
   // 4. Ask Gemini.
   const input: CorrectionInput = {
@@ -76,8 +92,7 @@ export async function processCorrect(env: Env, eventId: string, attempts: number
   // 6. No answer. Counted only if it was unusable (not Gemini being down); an urgent-looking added
   // line goes out now, all lines marked as before, rather than waiting for Gemini.
   if (!("verdict" in judged)) {
-    if (judged.badAnswer && row.attempts + 1 >= CORRECTION_MAX_BAD_ANSWERS) { await db.batch([expire, close()]); return {}; }
-    const urgent = input.added.some(c => stripMarkdown(c.line).length >= WATCH_MIN_NEW_CHARS);
+    if (judged.badAnswer && row.attempts + 1 >= CORRECTION_MAX_BAD_ANSWERS) { await releaseOrClose(expire); return {}; }
     const out = await db.batch([
       db.prepare("UPDATE corrections SET attempts = attempts + ?, nudged_at = datetime('now'), claimed_at = NULL WHERE event_id = ?")
         .bind(judged.badAnswer ? 1 : 0, eventId),
@@ -108,19 +123,17 @@ export async function processCorrect(env: Env, eventId: string, attempts: number
     const sentAt = new Date(Date.parse(f.a.created_at.replace(" ", "T") + "Z"));
     const payload = buildAlertPayload({ source: f.a.source, title: f.title, url: f.a.url, content: f.content, summary: f.summary }, { now: sentAt });
     const editId = `${f.a.id}|${eventId}`;
-    stmts.push(
-      db.prepare(`UPDATE alert_edits SET notes = json_insert(notes, '$[#]', ?) WHERE alert_id = ? AND state = 'pending' AND ${asRead.sql}`)
-        .bind(f.note, f.a.id, ...asRead.binds),
-      db.prepare(
-        `INSERT INTO alert_edits (id, alert_id, notes, due_at) SELECT ?, ?, json_array(?), datetime('now', ?)
-         WHERE NOT EXISTS (SELECT 1 FROM alert_edits WHERE alert_id = ? AND state = 'pending') AND ${asRead.sql}`
-      ).bind(editId, f.a.id, f.note, `+${EDIT_BATCH_MIN} minutes`, f.a.id, ...asRead.binds),
-      db.prepare(`UPDATE broadcasts SET payload = ? WHERE id = ? AND ${asRead.sql}`).bind(JSON.stringify(payload), f.a.id, ...asRead.binds),
-      db.prepare("UPDATE events SET content = ?, title = ?, summary = ? WHERE id = ? AND content = ? AND title = ?")
-        .bind(f.content, f.title, f.summary, f.a.id, f.a.content, f.a.title)
-    );
-    inserts.push({ at: stmts.length - 3, id: editId });
-    alertUpdates.push(stmts.length - 1);
+    stmts.push(db.prepare(`UPDATE alert_edits SET notes = json_insert(notes, '$[#]', ?) WHERE alert_id = ? AND state = 'pending' AND ${asRead.sql}`)
+      .bind(f.note, f.a.id, ...asRead.binds));
+    inserts.push({ at: stmts.length, id: editId });
+    stmts.push(db.prepare(
+      `INSERT INTO alert_edits (id, alert_id, notes, due_at) SELECT ?, ?, json_array(?), datetime('now', ?)
+       WHERE NOT EXISTS (SELECT 1 FROM alert_edits WHERE alert_id = ? AND state = 'pending') AND ${asRead.sql}`
+    ).bind(editId, f.a.id, f.note, `+${EDIT_BATCH_MIN} minutes`, f.a.id, ...asRead.binds));
+    stmts.push(db.prepare(`UPDATE broadcasts SET payload = ? WHERE id = ? AND ${asRead.sql}`).bind(JSON.stringify(payload), f.a.id, ...asRead.binds));
+    alertUpdates.push(stmts.length);
+    stmts.push(db.prepare("UPDATE events SET content = ?, title = ?, summary = ? WHERE id = ? AND content = ? AND title = ?")
+      .bind(f.content, f.title, f.summary, f.a.id, f.a.content, f.a.title));
   }
   // The rest only if every alert now holds its corrected text; otherwise it's retried soon, and
   // alerts corrected now show no change then while the rest are applied to their fresh text.
