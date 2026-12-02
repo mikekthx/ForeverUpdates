@@ -4,8 +4,8 @@
  * work (full-text fetches, diffs, model calls) to queue consumers, each with its own CPU budget.
  */
 
-import { FANOUT_LEASE_MIN, HOTFIX_TITLE, NUDGE_AFTER_MIN, NUDGE_PER_RUN, RECOVERY_MAX_FETCHES, OPERATIONAL_TITLE, REGIONS, WATCH_PROBES_PER_RUN, WATCH_TIERS } from "./config";
-import { kvGetMany, kvSet, placeholders, sqlTime } from "./db";
+import { ALERT_WATCH_INTERVAL_MIN, ALERT_WATCH_PROBES_PER_RUN, FANOUT_LEASE_MIN, HOTFIX_TITLE, NUDGE_AFTER_MIN, NUDGE_PER_RUN, RECOVERY_MAX_FETCHES, OPERATIONAL_TITLE, REGIONS, WATCH_PROBES_PER_RUN, WATCH_TIERS } from "./config";
+import { kvGetMany, kvSet, placeholders, recentAlertDocsSql, sqlTime } from "./db";
 import { staleBroadcastsStmt } from "./fanout";
 import { recordHealth } from "./health";
 import { errMessage, getHtml, getJson } from "./http";
@@ -53,13 +53,16 @@ export async function runPoll(env: Env, opts: { seedOnly?: boolean } = {}): Prom
   // 2. New documents. On the first run (or /seed) everything visible is recorded as already seen;
   //    only watch-worthy ones are fetched, to get a baseline for edit detection.
   const seeding = opts.seedOnly || !kv.has(seedFlag);
-  const existing = new Map<string, { url: string; title: string }>(); // key → stored URL and title
+  type Existing = { url: string; title: string; listing_title: string | null };
+  const existing = new Map<string, Existing>(); // key → stored URL, title and listing title
   for (let i = 0; i < hits.length; i += 50) {
     const chunk = hits.slice(i, i + 50).map(h => h.key);
-    const { results } = await db.prepare(`SELECT key, url, title FROM documents WHERE key IN (${placeholders(chunk.length)})`)
-      .bind(...chunk).all<{ key: string; url: string; title: string }>();
+    const { results } = await db.prepare(`SELECT key, url, title, listing_title FROM documents WHERE key IN (${placeholders(chunk.length)})`)
+      .bind(...chunk).all<{ key: string } & Existing>();
     for (const r of results ?? []) existing.set(r.key, r);
   }
+  const messages: WorkMessage[] = [];
+  await heldTitleChanges(db, hits.filter(h => !h.titleFromSlug && existing.has(h.key) && existing.get(h.key)!.listing_title !== h.title), existing, messages);
   // A news article renamed by Blizzard (a hotfix article gets each new day's date, and a new URL
   // slug): store the listing's URL, so probes and fetches go straight to it (the old one only
   // redirects in a browser; getHtml follows that as a fallback), and its title, so the edit that
@@ -75,7 +78,6 @@ export async function runPoll(env: Env, opts: { seedOnly?: boolean } = {}): Prom
       .bind(h.url, h.titleFromSlug ? existing.get(h.key)!.title : h.title, h.key)));
   }
   const fresh = hits.filter(h => !existing.has(h.key));
-  const messages: WorkMessage[] = [];
   const now = Date.now();
   if (fresh.length) {
     await db.batch(fresh.map(h => {
@@ -84,11 +86,11 @@ export async function runPoll(env: Env, opts: { seedOnly?: boolean } = {}): Prom
       if (queue) messages.push({ t: "fetch", key: h.key, baseline: seeding || undefined });
       return db.prepare(
         `INSERT OR IGNORE INTO documents
-           (key, kind, region, source, url, title, author, excerpt, forum_verified, post_number, title_from_slug,
+           (key, kind, region, source, url, title, listing_title, author, excerpt, forum_verified, post_number, title_from_slug,
             posted_at, status, watch_tier, watch_until, nudged_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
-        h.key, h.kind, h.region, h.source, h.url, h.title, h.author, h.excerpt,
+        h.key, h.kind, h.region, h.source, h.url, h.title, h.titleFromSlug ? null : h.title, h.author, h.excerpt,
         h.forumVerified ? 1 : 0, h.postNumber, h.titleFromSlug ? 1 : 0, h.postedAt,
         seeding ? "seeded" : "new",
         tier, tier ? sqlTime(now + WATCH_TIERS[tier].days * 86_400_000) : null,
@@ -148,16 +150,58 @@ export function postIdFromKey(key: string): { region: Region; id: number } | nul
   return m ? { region: m[1] as Region, id: Number(m[2]) } : null;
 }
 
+/**
+ * A listing title that changed on a document with an alert that can still be edited: held as a
+ * title-only change for the correct job, which judges whether the alert's title was wrong. The new
+ * title is remembered either way. Runs before the news rename below overwrites the stored title.
+ */
+async function heldTitleChanges(db: D1Database, changed: Hit[], existing: Map<string, { title: string; listing_title: string | null }>, messages: WorkMessage[]): Promise<void> {
+  if (!changed.length) return;
+  const { results } = await db.prepare(recentAlertDocsSql()).all<{ doc_key: string }>();
+  const eligible = new Set((results ?? []).map(r => r.doc_key));
+  const stmts: D1PreparedStatement[] = [];
+  const corrections: { at: number; id: string }[] = [];
+  for (const h of changed.filter(h => eligible.has(h.key))) {
+    const e = existing.get(h.key)!;
+    stmts.push(db.prepare("UPDATE documents SET listing_title = ? WHERE key = ?").bind(h.title, h.key));
+    // Not when the stored title already says it: titleWithLeadDate took the date from the post's notes.
+    if (e.listing_title == null || h.title === e.title) continue;
+    const id = `${h.key}@title:${(await sha256Hex(e.title + "\u0000" + h.title)).slice(0, 12)}`;
+    stmts.push(db.prepare(
+      `INSERT OR IGNORE INTO events (id, doc_key, kind, source, title, url, author, forum_verified, content, state)
+       SELECT ?, key, 'edit', source, title, url, author, forum_verified, COALESCE(body, excerpt), 'held' FROM documents WHERE key = ?`
+    ).bind(id, h.key));
+    corrections.push({ at: stmts.length, id });
+    stmts.push(db.prepare(
+      `INSERT OR IGNORE INTO corrections (event_id, doc_key, added, removed, old_title, new_title)
+       SELECT ?, ?, '[]', '[]', ?, ? WHERE EXISTS (SELECT 1 FROM events WHERE id = ? AND state = 'held')`
+    ).bind(id, h.key, e.title, h.title, id));
+  }
+  if (!stmts.length) return;
+  const out = await db.batch(stmts);
+  for (const c of corrections) if ((out[c.at].meta?.changes ?? 0) > 0) messages.push({ t: "correct", id: c.id });
+}
+
 async function probeWatched(db: D1Database): Promise<{ checked: number; changed: string[] }> {
+  // Posts with an alert that can still be edited come first, so a correction is noticed quickly.
+  const { results: alerted } = await db.prepare(
+    `SELECT key, kind, url, probe FROM documents
+     WHERE status = 'ok' AND body IS NOT NULL AND key IN (${recentAlertDocsSql()})
+       AND (checked_at IS NULL OR checked_at < datetime('now', '-${ALERT_WATCH_INTERVAL_MIN} minutes'))
+     ORDER BY checked_at ASC
+     LIMIT ?`
+  ).bind(ALERT_WATCH_PROBES_PER_RUN).all<{ key: string; kind: string; url: string; probe: string | null }>();
+  const first = alerted ?? [];
   const due = (tier: number) => `(watch_tier = ${tier} AND checked_at < datetime('now', '-${WATCH_TIERS[tier].intervalMin} minutes'))`;
   const { results } = await db.prepare(
     `SELECT key, kind, url, probe FROM documents
      WHERE status = 'ok' AND watch_tier > 0 AND watch_until > datetime('now')
        AND (checked_at IS NULL OR ${due(3)} OR ${due(2)} OR ${due(1)})
+       AND key NOT IN (${placeholders(first.length)})
      ORDER BY watch_tier DESC, checked_at ASC
      LIMIT ?`
-  ).bind(WATCH_PROBES_PER_RUN).all<{ key: string; kind: string; url: string; probe: string | null }>();
-  const rows = results ?? [];
+  ).bind(...first.map(r => r.key), Math.max(0, WATCH_PROBES_PER_RUN - first.length)).all<{ key: string; kind: string; url: string; probe: string | null }>();
+  const rows = [...first, ...(results ?? [])];
   if (!rows.length) return { checked: 0, changed: [] };
 
   const outcomes = await Promise.allSettled(rows.map(async row => {

@@ -581,7 +581,7 @@ assert.equal(shortAlert.content, "<@&123456789012345678>");
 assert.deepEqual(shortAlert.allowed_mentions, { parse: [], roles: ["123456789012345678"] });
 const badRole = buildAlertPayload({ source: "Blue Post (US)", title: "Queues", url: "https://e/x", content: "x", summary: "" }, { roleId: "everyone>" + "9".repeat(3000) }) as any;
 assert.deepEqual([badRole.content, badRole.allowed_mentions], [undefined, { parse: [] }], "a malformed role ID is ignored, not sent");
-const editAlert = buildAlertPayload({ source: "Blue Post (US)", title: "Known Issues (edited)", url: "https://e/k", content: `${UPDATE_MARKER}\nWe are tracking these issues.\n[NEW] Some realms are offline.\nQuest givers missing.`, summary: "" }, {}) as any;
+const editAlert = buildAlertPayload({ source: "Blue Post (US)", title: "Known Issues (updated)", url: "https://e/k", content: `${UPDATE_MARKER}\nWe are tracking these issues.\n[NEW] Some realms are offline.\nQuest givers missing.`, summary: "" }, {}) as any;
 assert.equal(editAlert.embeds[0].description, "Some realms are offline.", "an edit shows only the added lines");
 const parenAlert = buildAlertPayload({ source: "Blue Post (US)", title: "x", url: "https://e/a_(b)/c", content: "Word ".repeat(600), summary: "" }, {}) as any;
 assert.ok(parenAlert.embeds[0].description.endsWith("[Read the full post](https://e/a%5F%28b%29/c)"), "parentheses in a link are encoded");
@@ -776,7 +776,7 @@ assert.notEqual(threadKey("https://eu.forums.blizzard.com/en/wow/t/x/2408781/1")
 assert.equal(threadKey("https://us.forums.blizzard.com/en/wow/t/2408781/158"), "https://us.forums.blizzard.com/t/2408781", "a link without the slug");
 assert.equal(threadKey("https://news.blizzard.com/en-us/article/1/x"), "https://news.blizzard.com/en-us/article/1");
 const reply = (n: number, summary: string, extra: object = {}) => ({ ...blue(5, "Reply body. More text.", summary), id: `r${n}`, title: "Thread 900", url: `https://us.forums.blizzard.com/en/wow/t/t/900/${n}`, ...extra });
-const threadRows = [reply(1, "First."), blue(6, "Other topic."), reply(9, "", { title: "Thread 900 (edited)", content: `${UPDATE_MARKER}\n[NEW] Added line.` })];
+const threadRows = [reply(1, "First."), blue(6, "Other topic."), reply(9, "", { title: "Thread 900 (updated)", content: `${UPDATE_MARKER}\n[NEW] Added line.` })];
 // The thread's one TL;DR (escaped, one line), then a link to each post.
 const dThread = buildDigestMessage(threadRows, { threadTldr: new Map([[threadKey(threadRows[0].url), "Both *posts*\nsummed up. Second sentence."]]) });
 fits(dThread.payload);

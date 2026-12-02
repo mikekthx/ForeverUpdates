@@ -1085,6 +1085,168 @@ try {
         db.prepare("DELETE FROM events WHERE doc_key LIKE 'post:us:corr-%'")));
   }
 
+  // 3m. The real poll notices changes to alerted posts: each is probed every 15 minutes for 48 hours,
+  //     and its changes are held for correction (3l) instead of alerting as new.
+  {
+    const DEC1 = "WoW: Forever Hotfixes - December 1, 2026", DEC2 = "WoW: Forever Hotfixes - December 2, 2026";
+    const DEC3 = "WoW: Forever Hotfixes - December 3, 2026";
+    const notices = () => world.discord.filter(m => m.content?.startsWith("✏️ **Edit:**"));
+    const ownerNotices = () => world.discord.filter((m, i) => world.discordTo[i] === "1" && m.content?.startsWith("✏️ **Edit:**")).length;
+    const alertOf = async key => db.prepare("SELECT e.id, e.title, m.message_id FROM events e JOIN alert_messages m ON m.alert_id = e.id AND m.webhook_id = '' WHERE e.doc_key = ? ORDER BY e.created_at LIMIT 1").bind(key).first();
+    const setPost = (p, lines) => { world.posts[`us:${p.id}`].cooked = lines.map(l => `<p>${l}</p>`).join(""); };
+    const checkedAgo = (key, minutes) => db.prepare("UPDATE documents SET checked_at = datetime('now', ?) WHERE key = ?").bind(`-${minutes} minutes`, key).run();
+    const corrOf = async key => (await db.prepare("SELECT * FROM corrections WHERE doc_key = ?").bind(key).all()).results;
+    const sendDue = async () => {
+      await db.prepare("UPDATE alert_edits SET due_at = datetime('now', '-1 minute') WHERE state = 'pending'").run();
+      releaseHeldEdits(); await settle();
+    };
+    const fresh = async post => { world.usTracker = [...world.usTracker, post]; await poll(); await settle(); return `post:us:${post.id}`; };
+    const keys = [];
+
+    // (a) The Dec 1 shape: a hotfix reply (post #17, not watched by tier) alerts; Blizzard changes "15" to "12".
+    const hot = forumPost({ region: "us", categoryId: 348, title: DEC1, topicId: 7300, postNumber: 17,
+      text: ["<b>December 1, 2026</b>", "Realms restart for emergency maintenance at 3 PM today.", "- Stamina gives 15 health."].join("\n") });
+    const hotKey = await fresh(hot); keys.push(hotKey);
+    const hotAlert = await alertOf(hotKey), ownerMid = hotAlert?.message_id;
+    assert.ok(ownerMid, "the reply alerted");
+    assert.equal((await doc(hotKey)).watch_tier, 0);
+    assert.equal((await doc(hotKey)).listing_title, DEC1, "a fresh document keeps its listing title");
+    setPost(hot, ["<b>December 1, 2026</b>", "Realms restart for emergency maintenance at 3 PM today.", "- Stamina gives 12 health."]);
+    const fetched = () => world.fetches[`post:${hotKey.slice(5)}`];
+    const f0 = fetched();
+    await poll(); await settle();
+    assert.equal(fetched(), f0, "not probed again within 15 minutes");
+    await checkedAgo(hotKey, 16);
+    const noticesBefore = notices().length;
+    await poll(); await settle();
+    const [held] = await events(`doc_key = '${hotKey}' AND kind = 'edit'`);
+    assert.ok(held, "a change is recorded");
+    assert.deepEqual([held.state, held.classified_by, held.title], ["done", "correction", `${DEC1} (updated)`]);
+    const [c] = await corrOf(hotKey);
+    assert.deepEqual([c.event_id, c.state, JSON.parse(c.removed).map(l => l.line), JSON.parse(c.added).map(l => l.line)],
+      [held.id, "done", ["\\- Stamina gives 15 health."], ["\\- Stamina gives 12 health."]]); // as postText escapes them
+    assert.ok((await events(`id = '${hotAlert.id}'`))[0].content.includes("12 health"), "the alert's text is corrected");
+    await sendDue();
+    assert.equal(world.discordEdits.filter(e => e.mid === ownerMid).length, 1);
+    assert.equal(world.discord.filter(m => m.content?.startsWith("✏️ **Edit:**")).length, noticesBefore + 1);
+    ok("an alerted hotfix reply is probed after 15 minutes; its corrected number edits the alert, with one Edit message");
+
+    // (f) A new note in the same post is released as a forum post's "(updated)" alert.
+    const alertsF = alerts().length;
+    setPost(hot, ["<b>December 1, 2026</b>", "Realms restart for emergency maintenance at 3 PM today.", "- Stamina gives 12 health.", "Oceanic realms will also go offline for emergency maintenance at 5 PM."]);
+    await checkedAgo(hotKey, 16);
+    await poll(); await settle();
+    assert.equal(alerts().length, alertsF + 1);
+    assert.equal(alerts().at(-1).embeds[0].title, `${DEC1} (updated)`);
+    ok("a new note in an alerted forum post alerts as (updated)");
+
+    // (b) The same correction in the US and the EU copy: one Edit message in the owner's channel.
+    const crossText = ["<b>November 30, 2026</b>", "Realms restart for emergency maintenance tonight.", "- Agility gives 15 armor."];
+    const usC = forumPost({ region: "us", categoryId: 348, title: "WoW: Forever Hotfixes - November 30, 2026", text: crossText.join("\n"), topicId: 7301, postNumber: 5 });
+    const euC = forumPost({ region: "eu", categoryId: 360, title: "WoW: Forever Hotfixes - November 30, 2026", text: crossText.join("\n"), author: "Linxy", topicId: 7401, postNumber: 3 });
+    world.euTracker = [...world.euTracker, euC];
+    const usKey = await fresh(usC), euKey = `post:eu:${euC.id}`; keys.push(usKey, euKey);
+    assert.equal((await events(`doc_key = '${euKey}'`))[0].state, "duplicate");
+    const usMid = (await alertOf(usKey)).message_id;
+    world.posts[`us:${usC.id}`].cooked = world.posts[`eu:${euC.id}`].cooked = [...crossText.slice(0, 2), "- Agility gives 12 armor."].map(l => `<p>${l}</p>`).join("");
+    await checkedAgo(usKey, 16); await checkedAgo(euKey, 16);
+    const owner0 = ownerNotices();
+    await poll(); await settle();
+    const crossEdits = await events(`doc_key IN ('${usKey}', '${euKey}') AND kind = 'edit'`);
+    assert.deepEqual(crossEdits.map(e => e.state).sort(), ["done", "duplicate"], "the second copy is a duplicate of the held change");
+    assert.equal((await corrOf(usKey)).length + (await corrOf(euKey)).length, 1, "one correction");
+    await sendDue();
+    assert.equal(ownerNotices(), owner0 + 1, "one Edit message");
+    assert.equal(world.discordEdits.filter(e => e.mid === usMid).length, 1);
+    ok("the same correction in the US and EU copies: one correction, one Edit message");
+
+    // (c) The thread is renamed "December 3" while its Dec 1 alert is 20 hours old: no edit.
+    const ren = forumPost({ region: "us", categoryId: 348, title: DEC2, topicId: 7302, postNumber: 9,
+      text: ["<b>December 1, 2026</b>", "Realms restart for emergency maintenance at noon.", "- Spirit gives 3 mana."].join("\n") });
+    const renKey = await fresh(ren); keys.push(renKey);
+    const renAlert = await alertOf(renKey);
+    assert.deepEqual([renAlert.title, (await doc(renKey)).listing_title], [DEC1, DEC2]);
+    await db.prepare("UPDATE alert_messages SET created_at = datetime('now', '-20 hours') WHERE alert_id = ?").bind(renAlert.id).run();
+    ren.title = DEC3;
+    const editsC = world.discordEdits.length, noticesC = notices().length;
+    await poll(); await settle();
+    const [titleEv] = await events(`doc_key = '${renKey}' AND id LIKE '%@title:%'`);
+    assert.deepEqual([titleEv?.state, titleEv?.classified_by], ["done", "correction"], "the title change was held and judged");
+    const [tc] = await corrOf(renKey);
+    assert.deepEqual([tc.old_title, tc.new_title, tc.added, tc.removed, tc.state], [DEC1, DEC3, "[]", "[]", "done"]);
+    assert.equal((await doc(renKey)).listing_title, DEC3);
+    assert.equal((await doc(renKey)).title, DEC1);
+    assert.equal((await alertOf(renKey)).title, DEC1);
+    releaseHeldEdits(); await settle();
+    assert.deepEqual([world.discordEdits.length, notices().length], [editsC, noticesC], "no edit, no Edit message");
+    await poll(); await settle();
+    assert.equal((await events(`doc_key = '${renKey}' AND id LIKE '%@title:%'`)).length, 1, "the same title isn't a change again");
+    ok("a hotfix thread renamed for a later day doesn't edit an earlier day's alert");
+
+    // (d) A title correction ("December 2" → "December 1", as the post's notes say): the alert's title is edited.
+    const fix = forumPost({ region: "us", categoryId: 348, title: DEC2, topicId: 7303, postNumber: 4,
+      text: ["Hotfixes for December 1, 2026 are live.", "Realms restart for emergency maintenance at 6 PM.", "- Strength gives 2 attack power."].join("\n") });
+    const fixKey = await fresh(fix); keys.push(fixKey);
+    const fixAlert = await alertOf(fixKey);
+    assert.equal(fixAlert.title, DEC2);
+    fix.title = DEC1;
+    await poll(); await settle();
+    assert.equal((await alertOf(fixKey)).title, DEC1);
+    assert.equal((await doc(fixKey)).title, DEC1);
+    await sendDue();
+    const fixEdit = world.discordEdits.filter(e => e.mid === fixAlert.message_id);
+    assert.equal(fixEdit.length, 1);
+    assert.equal(fixEdit[0].body.embeds[0].title, DEC1);
+    ok("a corrected thread title edits the alert's title");
+
+    // (e) 49 hours after the alert, a change is handled as before: no alert probe, no held event.
+    const late = forumPost({ region: "us", categoryId: 348, title: "Realm maintenance notes", topicId: 7304, postNumber: 6,
+      text: ["Realms restart for emergency maintenance at 7 PM.", "- Stamina gives 15 health."].join("\n") });
+    const lateKey = await fresh(late); keys.push(lateKey);
+    const lateAlert = await alertOf(lateKey);
+    await db.prepare("UPDATE alert_messages SET created_at = datetime('now', '-49 hours') WHERE alert_id = ?").bind(lateAlert.id).run();
+    setPost(late, ["Realms restart for emergency maintenance at 7 PM.", "- Stamina gives 12 health.", "Realms will restart again tomorrow at 7 PM for more emergency maintenance."]);
+    await checkedAgo(lateKey, 24 * 60);
+    const lateFetches = world.fetches[`post:${lateKey.slice(5)}`];
+    await poll(); await settle();
+    assert.equal(world.fetches[`post:${lateKey.slice(5)}`], lateFetches, "no alert probe");
+    await db.prepare("UPDATE documents SET watch_tier = 2, watch_until = datetime('now', '+1 day') WHERE key = ?").bind(lateKey).run();
+    await poll(); await settle();
+    const [lateEdit] = await events(`doc_key = '${lateKey}' AND kind = 'edit'`);
+    assert.ok(lateEdit, "the tier probe finds the change");
+    assert.ok(lateEdit.state === "done" && lateEdit.classified_by !== "correction", "classified, not held");
+    assert.equal((await corrOf(lateKey)).length, 0);
+    ok("49 hours after an alert, a change is handled as before");
+
+    // (g) 5 recent alerts and 5 tier watches due: never more than 6 probes, the alerts' 4 first.
+    const gKeys = Array.from({ length: 10 }, (_, i) => `post:us:${7600 + i}`);
+    gKeys.forEach((k, i) => { world.posts[`us:${7600 + i}`] = { id: 7600 + i, cooked: "<p>Unchanged.</p>", username: "Kaivax" }; });
+    await db.batch(gKeys.flatMap((k, i) => [
+      db.prepare(`INSERT INTO documents (key, kind, region, source, url, title, author, body, status, watch_tier, watch_until, checked_at)
+        VALUES (?, 'post', 'us', 'Blue Post (US)', 'https://x', 'T', 'Kaivax', 'Unchanged.', 'ok', ?, datetime('now', '+1 day'), datetime('now', '-1 day'))`).bind(k, i < 5 ? 0 : 2),
+      ...(i < 5 ? [
+        db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, content, state, alert_state) VALUES (?, ?, 'new', 's', 'T', 'u', 'a', 'x', 'done', 'sent')`).bind(`${k}@new`, k),
+        db.prepare("INSERT INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, '', ?, '100')").bind(`${k}@new`, String(7_000_000 + i))
+      ] : [])
+    ]));
+    const before = { ...world.fetches };
+    await poll();
+    const delta = k => (world.fetches[k] ?? 0) - (before[k] ?? 0);
+    const total = Object.keys(world.fetches).reduce((n, k) => n + delta(k), 0);
+    assert.equal(total, 6, "probes per run are capped");
+    assert.equal(gKeys.slice(0, 5).reduce((n, k) => n + delta(k), 0), 4, "alerted posts' probes come first");
+    await db.batch([
+      db.prepare(`DELETE FROM alert_messages WHERE alert_id IN (${gKeys.map(() => "?").join(",")})`).bind(...gKeys.map(k => `${k}@new`)),
+      db.prepare(`DELETE FROM events WHERE doc_key IN (${gKeys.map(() => "?").join(",")})`).bind(...gKeys),
+      db.prepare(`DELETE FROM documents WHERE key IN (${gKeys.map(() => "?").join(",")})`).bind(...gKeys)
+    ]);
+    await settle();
+    ok("probes per run stay at 6, alerted posts first");
+
+    // Keeps the digest tests' counts.
+    await db.prepare(`UPDATE events SET digest_state = 'sent' WHERE digest_state = 'queued' AND doc_key IN (${keys.map(() => "?").join(",")})`).bind(...keys).run();
+  }
+
   // 4. Article page fails once → retried (not classified from its teaser), then classified in full.
   world.newsHtml += newsCard(5, "Class Tuning Incoming", "Changes arrive next week");
   world.articles["5"] = articlePage(["WoW: Forever class tuning: Paladin Seal of Command damage increased by 10% on November 10."]);
@@ -1325,7 +1487,7 @@ try {
   before = alerts().length;
   await poll(); await settle();
   assert.equal(alerts().length, before + 1, "one alert; EU copy collapsed");
-  assert.match(alerts().at(-1).embeds[0].title, /Known Issues \(edited\)/);
+  assert.match(alerts().at(-1).embeds[0].title, /Known Issues \(updated\)/);
   world.posts[`us:${kiUs.id}`].cooked = edit(["Players are stuck in login queues on Normal realms; we are adding capacity.", "Some realms are offline for an emergency restart."]);
   await makeDue("key = 'post:us:" + kiUs.id + "'");
   await poll(); await settle();

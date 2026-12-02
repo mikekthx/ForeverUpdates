@@ -17,12 +17,12 @@ import {
 } from "./config";
 import { processAlertEdit } from "./alertEdits";
 import { processCorrect } from "./corrections";
-import { bumpCounter } from "./db";
+import { bumpCounter, recentAlertDocsSql } from "./db";
 import { maybeSendDigest } from "./digest";
 import { DiscordError, postDiscord } from "./discord";
 import { processFanout } from "./fanout";
 import { errMessage, getHtml, getJson } from "./http";
-import { UPDATE_MARKER, focusEdit, markAddedLines } from "./lib/diff";
+import { UPDATE_MARKER, focusEdit, lineChanges, markAddedLines } from "./lib/diff";
 import { buildAlertPayload } from "./lib/discord";
 import { fingerprintEdit, fingerprintNew } from "./lib/fingerprint";
 import { titleWithLeadDate, isNewsCopyExcerpt, newsPointerArticleId, postText } from "./lib/forum";
@@ -98,7 +98,9 @@ async function fetchPage(doc: DocRow): Promise<Page> {
 
 export async function processFetch(env: Env, key: string, baseline: boolean, attempts: number): Promise<Outcome> {
   const db = env.DB;
-  const doc = await db.prepare("SELECT * FROM documents WHERE key = ?").bind(key).first<DocRow>();
+  // alerted: it has an alert that can still be edited, so a change is held for correction (src/corrections.ts).
+  const doc = await db.prepare(`SELECT *, key IN (${recentAlertDocsSql()}) AS alerted FROM documents WHERE key = ?`)
+    .bind(key).first<DocRow & { alerted: number }>();
   if (!doc) return {};
   // "recovering": first classified from its teaser because the page wouldn't load; now retried for
   // the full text, which gets its own event (the teaser event already used "<key>@new").
@@ -159,6 +161,7 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
   const maxContent = doc.kind === "post" ? FORUM_CONTENT_MAX : NEWS_CONTENT_MAX;
   let event: { id: string; kind: "new" | "edit"; title: string; content: string; fingerprint: string };
   let videoOnly = false; // an edit that only added a video
+  let held: { added: string; removed: string } | null = null; // a change to an alerted post: its corrections row's lines
   if (isNew) {
     event = {
       id: recovering ? `${key}@full` : `${key}@new`,
@@ -166,20 +169,28 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
     };
   } else {
     const { added, marked } = markAddedLines(doc.body!, text);
-    // A new video counts too, though its link line is short.
-    if (!added.some(l => stripMarkdown(l).length >= WATCH_MIN_NEW_CHARS || VIDEO_LINE_RE.test(l))) {
+    const changes = lineChanges(doc.body!, text);
+    const addedLines = changes.added.map(c => c.line), removedLines = changes.removed.map(c => c.line);
+    // An alerted post: any changed line may be a correction. Otherwise a new video counts too, though its link line is short.
+    if (doc.alerted ? !addedLines.length && !removedLines.length
+      : !added.some(l => stripMarkdown(l).length >= WATCH_MIN_NEW_CHARS || VIDEO_LINE_RE.test(l))) {
       // Cosmetic change (date stamp, whitespace): remember the new probe, keep the old baseline.
       await db.prepare("UPDATE documents SET probe = ?, checked_at = datetime('now') WHERE key = ?").bind(page.probe, key).run();
       return {};
     }
-    videoOnly = added.every(l => VIDEO_LINE_RE.test(l));
-    event = {
-      id: `${key}@${shortHash(added.join("\n"))}`,
-      kind: "edit",
-      title: `${title} (${doc.kind === "post" ? "edited" : "updated"})`,
-      content: clipMarkdown(focusEdit(`${UPDATE_MARKER}\n${marked}`, maxContent), maxContent),
-      fingerprint: await fingerprintEdit(title, added)
-    };
+    videoOnly = addedLines.length > 0 && !removedLines.length && addedLines.every(l => VIDEO_LINE_RE.test(l));
+    const content = clipMarkdown(focusEdit(`${UPDATE_MARKER}\n${marked}`, maxContent), maxContent);
+    if (doc.alerted) {
+      held = { added: JSON.stringify(changes.added), removed: JSON.stringify(changes.removed) };
+      event = {
+        id: `${key}@${shortHash(addedLines.join("\n") + "\n\u0000\n" + removedLines.join("\n"))}`,
+        kind: "edit", title: `${title} (updated)`, content,
+        // The removed lines too, so two different deletions don't look like crossposts.
+        fingerprint: await fingerprintEdit(title, [...addedLines, "\u0000", ...removedLines])
+      };
+    } else {
+      event = { id: `${key}@${shortHash(added.join("\n"))}`, kind: "edit", title: `${title} (updated)`, content, fingerprint: await fingerprintEdit(title, added) };
+    }
   }
 
   // Only a video was added: there's no text to judge, so it's stored already decided (no model
@@ -189,7 +200,7 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
   let decided: { relevant: number; category: string } | null = null;
   if (videoOnly) {
     const prior = await db.prepare(
-      `SELECT relevant, category FROM events WHERE doc_key = ? AND state = 'done' AND classified_by != 'video-edit'
+      `SELECT relevant, category FROM events WHERE doc_key = ? AND state = 'done' AND classified_by NOT IN ('video-edit', 'correction')
        ORDER BY created_at DESC, rowid DESC LIMIT 1`
     ).bind(key).first<{ relevant: number | null; category: string | null }>();
     decided = { relevant: doc.forum_verified || prior?.relevant === 1 ? 1 : 0, category: prior?.category ?? "General Community" };
@@ -199,6 +210,8 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
   // and EU copies at the same moment can't both see "no duplicate yet" (D1 runs a batch as one
   // transaction). The same text from another source (a news edit and a forum reply) counts too. A
   // copy of an event already judged irrelevant is triaged itself: a forum copy is always relevant.
+  // A held change (or one closed as a correction) counts too, so the other copy's change is its
+  // duplicate and corrected once.
   const [insert, , stored] = await db.batch([
     db.prepare(
       `INSERT OR IGNORE INTO events (id, doc_key, kind, source, title, url, author, forum_verified, content,
@@ -207,16 +220,21 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
               CASE WHEN dup.id IS NULL THEN ?13 ELSE 'duplicate' END, dup.id, datetime('now'),
               ?14, ?15, ?16, ?17, ?18, ?19, CASE WHEN dup.id IS NULL THEN ?20 END
        FROM (SELECT COALESCE(?12, (SELECT id FROM events WHERE fingerprint = ?10 AND doc_key != ?2
-                       AND created_at > datetime('now', ?11) AND (state = 'pending' OR (state = 'done' AND relevant = 1))
+                       AND created_at > datetime('now', ?11)
+                       AND (state IN ('pending', 'held') OR (state = 'done' AND (relevant = 1 OR classified_by = 'correction')))
                        ORDER BY created_at, id LIMIT 1)) AS id) AS dup`
     ).bind(event.id, key, event.kind, doc.source, event.title, doc.url, author, doc.forum_verified,
       // An untriaged copy has no fingerprint, so it can't make a later event look like a crosspost.
       event.content, pointsTo ? null : event.fingerprint, `-${CROSSPOST_WINDOW_DAYS} days`, pointsTo,
-      decided ? "done" : "pending", decided ? "video-edit" : null, decided?.relevant ?? null, decided ? 0 : null,
+      decided ? "done" : held ? "held" : "pending", decided ? "video-edit" : null, decided?.relevant ?? null, decided ? 0 : null,
       decided?.category ?? null, decided ? "" : null, decided ? "Only a video was added." : null,
       decided?.relevant ? "queued" : null),
     saveDoc,
-    db.prepare("SELECT state FROM events WHERE id = ?").bind(event.id)
+    db.prepare("SELECT state FROM events WHERE id = ?").bind(event.id),
+    ...(held ? [db.prepare(
+      `INSERT OR IGNORE INTO corrections (event_id, doc_key, added, removed)
+       SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM events WHERE id = ? AND state = 'held')`
+    ).bind(event.id, key, held.added, held.removed, event.id)] : [])
   ]);
   const inserted = (insert.meta?.changes ?? 0) > 0;
   const state = (stored.results?.[0] as { state?: string } | undefined)?.state;
@@ -227,6 +245,9 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
     // re-queues pending events after NUDGE_AFTER_MIN.
     try { await env.CLASSIFY.send({ id: event.id }); }
     catch (err) { console.warn(`Classify enqueue failed for ${event.id}; sweeper will retry:`, errMessage(err)); }
+  } else if (state === "held") {
+    try { await env.WORK.send({ t: "correct", id: event.id }); }
+    catch (err) { console.warn(`Correct enqueue failed for ${event.id}; sweeper will retry:`, errMessage(err)); }
   }
   return {};
 }
