@@ -54,11 +54,37 @@ interface Claimed {
   message_id: string | null; channel_id: string | null;   // an edit: where that channel's alert is
 }
 
+/**
+ * For an edit delivery `d`: another edit of the same alert is in flight to that channel (claimed
+ * within the lease, not finished). Such a delivery isn't claimed, so an older edit's PATCH can't land
+ * after a newer one's. (A run stalled past the lease is the known at-least-once limit.) False for
+ * other kinds. FANOUT_LEASE_MIN is a constant, not input.
+ */
+const EDIT_IN_FLIGHT = `EXISTS (
+  SELECT 1 FROM deliveries o JOIN broadcasts ob ON ob.id = o.broadcast_id
+  WHERE o.webhook_id = d.webhook_id AND o.broadcast_id != d.broadcast_id AND o.state = 'pending'
+    AND o.claim IS NOT NULL AND o.claimed_at >= datetime('now', '-${FANOUT_LEASE_MIN} minutes') AND ob.kind = 'edit'
+    AND json_extract(ob.payload, '$.alertId') = (SELECT json_extract(payload, '$.alertId') FROM broadcasts WHERE id = d.broadcast_id AND kind = 'edit'))`;
+
+/** Pending deliveries of a broadcast that no live claim holds: `n` ready now, `blocked` behind another edit. */
+const remainingStmt = (db: D1Database, id: string) => db.prepare(
+  `SELECT COALESCE(SUM(NOT ${EDIT_IN_FLIGHT}), 0) AS n, COALESCE(SUM(${EDIT_IN_FLIGHT}), 0) AS blocked
+   FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id
+   WHERE d.broadcast_id = ? AND d.state = 'pending' AND (d.claimed_at IS NULL OR d.claimed_at < datetime('now', ?))`
+).bind(id, `-${FANOUT_LEASE_MIN} minutes`);
+
+/** Queues the next part: now if channels are ready, in a minute if they only wait for another edit. */
+function nextPart(env: Env, id: string, remaining: { n?: number; blocked?: number } | undefined): Promise<void> | null {
+  if (Number(remaining?.n ?? 0) > 0) return env.WORK.send({ t: "fanout", id });
+  if (Number(remaining?.blocked ?? 0) > 0) return env.WORK.send({ t: "fanout", id }, { delaySeconds: 60 });
+  return null;
+}
+
 /** Posts one broadcast to up to FANOUT_PER_MESSAGE channels, then queues the next part if any remain. */
 export async function processFanout(env: Env, id: string): Promise<void> {
   const db = env.DB;
   const claim = crypto.randomUUID();
-  const [, claimedRes, broadcastRes] = await db.batch<any>([
+  const [, claimedRes, broadcastRes, , remainingRes] = await db.batch<any>([
     db.prepare(
       // A digest is marked sent before it's posted: if this run stops after Discord took it, it's
       // never posted again (at most once, like the owner's channel). An alert stays pending.
@@ -68,7 +94,7 @@ export async function processFanout(env: Env, id: string): Promise<void> {
        WHERE rowid IN (
          SELECT d.rowid FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id
          WHERE d.broadcast_id = ?2 AND d.state = 'pending'
-           AND (d.claimed_at IS NULL OR d.claimed_at < datetime('now', ?3))
+           AND (d.claimed_at IS NULL OR d.claimed_at < datetime('now', ?3)) AND NOT ${EDIT_IN_FLIGHT}
          -- An edit is up to three requests per channel (edit the alert, post the Edit message, and
          -- edit it again if the alert changed meanwhile).
          ORDER BY d.created_at LIMIT CASE WHEN (SELECT kind FROM broadcasts WHERE id = ?2) = 'edit' THEN CAST(?4 AS INTEGER) / 3 ELSE ?4 END)`
@@ -87,12 +113,18 @@ export async function processFanout(env: Env, id: string): Promise<void> {
        LEFT JOIN broadcasts a ON b.kind = 'edit' AND a.id = json_extract(b.payload, '$.alertId') AND a.kind = 'alert'
        WHERE b.id = ?`
     ).bind(id),
-    db.prepare("UPDATE broadcasts SET nudged_at = datetime('now') WHERE id = ?").bind(id)
+    db.prepare("UPDATE broadcasts SET nudged_at = datetime('now') WHERE id = ?").bind(id),
+    remainingStmt(db, id)
   ]);
   const rows = (claimedRes.results ?? []) as Claimed[];
   const broadcast = broadcastRes.results?.[0] as { kind: BroadcastKind; payload: string; alert_payload: string | null } | undefined;
   if (!broadcast) return; // pruned
-  if (!rows.length) return;
+  if (!rows.length) {
+    // Every channel left waits for another edit of this alert: this part comes back for them.
+    try { await nextPart(env, id, remainingRes.results?.[0]); }
+    catch (err) { console.warn(`Fanout re-enqueue failed for ${id}; sweeper will retry:`, errMessage(err)); }
+    return;
+  }
 
   const payload = JSON.parse(broadcast.payload) as Record<string, unknown>;
   const isEdit = broadcast.kind === "edit";
@@ -124,9 +156,11 @@ export async function processFanout(env: Env, id: string): Promise<void> {
   const stmts: D1PreparedStatement[] = [];
   const sent: string[] = [];
   let retries = 0, retryAfterSec = 0;
+  // A failed edit attempt is finished: it lets go of its claim (claimed_at still delays its retry),
+  // so it doesn't hold back a newer edit to that channel.
   const setState = (r: Claimed, state: "pending" | "sent" | "failed", error: string | null) => stmts.push(
-    db.prepare("UPDATE deliveries SET state = ?, last_error = ? WHERE broadcast_id = ? AND webhook_id = ? AND claim = ?")
-      .bind(state, error && clip(error, 300), id, r.webhook_id, claim));
+    db.prepare("UPDATE deliveries SET state = ?, last_error = ?, claim = CASE WHEN ? THEN NULL ELSE claim END WHERE broadcast_id = ? AND webhook_id = ? AND claim = ?")
+      .bind(state, error && clip(error, 300), isEdit && state === "pending" ? 1 : 0, id, r.webhook_id, claim));
   outcomes.forEach((o, i) => {
     const r = rows[i];
     if (isEdit && !r.message_id) { setState(r, "failed", "no message"); return; }
@@ -165,19 +199,16 @@ export async function processFanout(env: Env, id: string): Promise<void> {
       `UPDATE webhooks SET last_ok_at = datetime('now'), last_error = NULL WHERE id IN (${placeholders(sent.length)})`
     ).bind(...sent));
   }
-  stmts.push(db.prepare(
-    `SELECT COUNT(*) AS n FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id
-     WHERE d.broadcast_id = ? AND d.state = 'pending' AND (d.claimed_at IS NULL OR d.claimed_at < datetime('now', ?))`
-  ).bind(id, `-${FANOUT_LEASE_MIN} minutes`));
+  stmts.push(remainingStmt(db, id));
   const results = await db.batch<any>(stmts);
   await bumpCounter(db, `fanout:${broadcast.kind}`, sent.length);
 
-  // Channels ready now (never tried, or an earlier claim expired): next part now. Channels that failed
-  // in this run: one message after their claim expires,
-  // within the sweeper's window so the two don't overlap.
-  const fresh = Number(results.at(-1)?.results?.[0]?.n ?? 0);
+  // Channels ready now (never tried, or an earlier claim expired): next part now; channels waiting
+  // for another edit: in a minute. Channels that failed in this run: one message after their claim
+  // expires, within the sweeper's window so the two don't overlap.
   const sends: Promise<void>[] = [];
-  if (fresh > 0) sends.push(env.WORK.send({ t: "fanout", id }));
+  const next = nextPart(env, id, results.at(-1)?.results?.[0]);
+  if (next) sends.push(next);
   if (retries > 0) {
     const delaySeconds = Math.min(Math.max(retryAfterSec, FANOUT_LEASE_MIN * 60 + 10), (NUDGE_AFTER_MIN - 5) * 60);
     sends.push(env.WORK.send({ t: "fanout", id }, { delaySeconds }));

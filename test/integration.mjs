@@ -24,7 +24,7 @@ const world = {
   discordFailNext: 0, discordFailStatus: 500, discordDropReplyNext: 0, discord: [], geminiCalls: [],
   // Other servers' webhooks: the id each message went to (parallel to discord), OAuth codes, deletes.
   discordTo: [], oauthCodes: {}, oauthExchanges: 0, deletedWebhooks: [], goneWebhooks: new Set(), webhookFail: {},
-  webhook429: {}, msgSeq: 0, discordSent: [], discordEdits: [], deletedMessages: new Set(), onWebhookPost: null, // onWebhookPost(id): runs while a post is in flight, before Discord answers
+  webhook429: {}, msgSeq: 0, discordSent: [], discordEdits: [], deletedMessages: new Set(), onWebhookPost: null, // onWebhookPost(id, method): runs while a post is in flight, before Discord answers
   heldEdits: [], // delayed "edit" work messages, held until releaseHeldEdits()
   correctionJudge: null // input => the correction verdict Gemini returns (default: defaultCorrectionJudge)
 };
@@ -168,7 +168,7 @@ async function outbound(request) {
     if (world.goneWebhooks.has(hookId)) return jsonRes({ message: "Unknown Webhook", code: 10015 }, 404);
     if (world.webhookFail[hookId] > 0) { world.webhookFail[hookId]--; return new Response("bad gateway", { status: 502 }); }
     if (world.webhook429[hookId] > 0) { world.webhook429[hookId]--; return jsonRes({ message: "You are being rate limited.", retry_after: 2, global: false }, 429); }
-    if (world.onWebhookPost) await world.onWebhookPost(hookId);
+    if (world.onWebhookPost) await world.onWebhookPost(hookId, request.method);
     if (world.discordFailNext > 0) { world.discordFailNext--; return new Response("boom", { status: world.discordFailStatus }); }
     if (isGet) return jsonRes({ guild_id: `9000${hookId}`, channel_id: `${hookId}00` });
     if (request.method === "PATCH") {
@@ -841,36 +841,74 @@ try {
     assert.ok(latePatches.every(p => p.body.embeds[0].description.includes("Version B text.")), "the last PATCH still says B");
     assert.equal(latePatches.at(-1).body.content, undefined, "the role mention isn't touched");
 
-    // Overlapping edit jobs: while edit B's PATCH is in flight, correction C lands and C's edit job
-    // PATCHes the message. B's request then completes with B's text; it's followed by C again.
+    // Overlapping edit jobs are serialized per alert and channel (R2). While edit B's PATCH is in
+    // flight, correction C lands and C's edit job starts: it's deferred (the owner's job returns a
+    // retry in 60 s; a subscriber delivery stays pending and its part re-queues itself), B's job
+    // PATCHes C once more after its own request, and C's job then runs and PATCHes C.
     const nested = body => worker.queue("forever-updates-work", [{ id: `m${++msgSeq}`, timestamp: new Date(), body, attempts: 1 }]);
+    const seedRace = (alertIdR, mid, viaOwner) => db.batch([
+      db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, content, state, relevant, critical, summary, alert_state, created_at)
+        VALUES (?, ?, 'new', 'Blue Post (US)', 'Race', 'https://us.forums.blizzard.com/en/wow/t/t/7003/1', 'Kaivax', 'Version B text.', 'done', 1, 1, 'Race.', 'sent', datetime('now', '-1 hour'))`).bind(alertIdR, alertIdR.split("@")[0]),
+      db.prepare("INSERT INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, ?, ?, ?)").bind(alertIdR, viaOwner ? "" : sub, mid, viaOwner ? "100" : `${sub}00`),
+      ...(viaOwner ? [] : [db.prepare("INSERT INTO broadcasts (id, kind, payload) VALUES (?, 'alert', ?)").bind(alertIdR, alertJson("Version B text."))]),
+      db.prepare("INSERT INTO alert_edits (id, alert_id, notes, due_at) VALUES (?, ?, '[\"B\"]', datetime('now', '-1 minute'))").bind(`${alertIdR}|cB`, alertIdR)
+    ]);
+    // Correction `v` commits: the alert's text and stored payload, and its pending edit row (cC).
+    const commit = (alertIdR, v) => db.batch([
+      db.prepare("UPDATE events SET content = ? WHERE id = ?").bind(`Version ${v} text.`, alertIdR),
+      db.prepare("UPDATE broadcasts SET payload = ? WHERE id = ?").bind(alertJson(`Version ${v} text.`), alertIdR),
+      db.prepare(`INSERT INTO alert_edits (id, alert_id, notes, due_at) VALUES (?, ?, ?, datetime('now', '-1 minute'))
+        ON CONFLICT(id) DO UPDATE SET notes = excluded.notes`).bind(`${alertIdR}|cC`, alertIdR, JSON.stringify([v]))
+    ]);
+    // The newer job (cC) runs now; the owner's, if deferred, is re-delivered once the test settles.
+    const runNewer = async (alertIdR, viaOwner, deferred) => {
+      const r = await nested({ t: "edit", id: `${alertIdR}|cC` });
+      if (r.retryMessages?.length) deferred.push({ t: "edit", id: `${alertIdR}|cC` });
+      if (!viaOwner) await nested({ t: "fanout", id: `edit:${alertIdR}|cC` });
+    };
+    const texts = mid => world.discordEdits.filter(e => e.mid === mid).map(e => e.body.embeds[0].description.match(/Version (\w)/)[1]).join("");
     const race = async ({ alertIdR, mid, hook, viaOwner }) => {
-      await db.batch([
-        db.prepare(`INSERT INTO events (id, doc_key, kind, source, title, url, author, content, state, relevant, critical, summary, alert_state, created_at)
-          VALUES (?, ?, 'new', 'Blue Post (US)', 'Race', 'https://us.forums.blizzard.com/en/wow/t/t/7003/1', 'Kaivax', 'Version B text.', 'done', 1, 1, 'Race.', 'sent', datetime('now', '-1 hour'))`).bind(alertIdR, alertIdR.split("@")[0]),
-        db.prepare("INSERT INTO alert_messages (alert_id, webhook_id, message_id, channel_id) VALUES (?, ?, ?, ?)").bind(alertIdR, viaOwner ? "" : sub, mid, viaOwner ? "100" : `${sub}00`),
-        ...(viaOwner ? [] : [db.prepare("INSERT INTO broadcasts (id, kind, payload) VALUES (?, 'alert', ?)").bind(alertIdR, alertJson("Version B text."))]),
-        db.prepare("INSERT INTO alert_edits (id, alert_id, notes, due_at) VALUES (?, ?, '[\"B\"]', datetime('now', '-1 minute'))").bind(`${alertIdR}|cB`, alertIdR)
-      ]);
+      await seedRace(alertIdR, mid, viaOwner);
+      const deferred = [];
       world.onWebhookPost = async hid => {
         if (hid !== hook) return;
         world.onWebhookPost = null;
-        await db.batch([
-          db.prepare("UPDATE events SET content = 'Version C text.' WHERE id = ?").bind(alertIdR),
-          db.prepare("UPDATE broadcasts SET payload = ? WHERE id = ?").bind(alertJson("Version C text."), alertIdR),
-          db.prepare("INSERT INTO alert_edits (id, alert_id, notes, due_at) VALUES (?, ?, '[\"C\"]', datetime('now', '-1 minute'))").bind(`${alertIdR}|cC`, alertIdR)
-        ]);
-        await nested({ t: "edit", id: `${alertIdR}|cC` });
-        if (!viaOwner) await nested({ t: "fanout", id: `edit:${alertIdR}|cC` });
+        await commit(alertIdR, "C");
+        await runNewer(alertIdR, viaOwner, deferred);
       };
       queueWork({ t: "edit", id: `${alertIdR}|cB` }); await settle();
       world.onWebhookPost = null;
-      const patches = world.discordEdits.filter(e => e.mid === mid);
-      assert.ok(patches.at(-1).body.embeds[0].description.includes("Version C text."), `${viaOwner ? "owner" : "subscriber"}: the last PATCH says C`);
-      assert.equal(patches.length, 3, "B's, C's, then C's again: one extra PATCH");
+      assert.equal(deferred.length, viaOwner ? 1 : 0, "the owner's newer job was deferred");
+      deferred.forEach(queueWork); await settle();
+      assert.equal(texts(mid), "BCC", `${viaOwner ? "owner" : "subscriber"}: B's PATCH, B's job re-PATCHes C, then C's job runs after it`);
     };
     await race({ alertIdR: "post:us:edit-race1@new", mid: "5000009", hook: "1", viaOwner: true });
     await race({ alertIdR: "post:us:edit-race2@new", mid: "5000010", hook: sub, viaOwner: false });
+
+    // GPT's sequence: B's PATCH completes; the older job reads C and starts its corrective PATCH C;
+    // correction D commits; the newer job would PATCH D and finish; the older PATCH C completes.
+    // Serialized, the newer job waits, so Discord ends on D, the stored text.
+    const replay = async ({ alertIdR, mid, hook, viaOwner }) => {
+      await seedRace(alertIdR, mid, viaOwner);
+      const deferred = [];
+      let patches = 0;
+      world.onWebhookPost = async (hid, method) => {
+        if (hid !== hook || method !== "PATCH") return;
+        patches++;
+        if (patches === 1) await commit(alertIdR, "C");
+        if (patches === 2) { await commit(alertIdR, "D"); await runNewer(alertIdR, viaOwner, deferred); }
+      };
+      queueWork({ t: "edit", id: `${alertIdR}|cB` }); await settle();
+      deferred.forEach(queueWork); await settle();
+      world.onWebhookPost = null;
+      const last = world.discordEdits.filter(e => e.mid === mid).at(-1).body;
+      const stored = await db.prepare("SELECT e.content, b.payload FROM events e LEFT JOIN broadcasts b ON b.id = e.id WHERE e.id = ?").bind(alertIdR).first();
+      assert.equal(stored.content, "Version D text.");
+      if (viaOwner) assert.ok(last.embeds[0].description.includes(stored.content), `owner: Discord shows the stored text, not ${texts(mid)}`);
+      else assert.deepEqual(last, JSON.parse(stored.payload), `subscriber: Discord shows the stored payload, not ${texts(mid)}`);
+    };
+    await replay({ alertIdR: "post:us:edit-race3@new", mid: "5000011", hook: "1", viaOwner: true });
+    await replay({ alertIdR: "post:us:edit-race4@new", mid: "5000012", hook: sub, viaOwner: false });
 
     await db.batch([
       db.prepare("DELETE FROM deliveries WHERE webhook_id IN (?, ?)").bind(sub, gone),

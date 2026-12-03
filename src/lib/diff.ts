@@ -38,38 +38,45 @@ export function markAddedLines(oldText: string, newText: string): { added: strin
  */
 export interface ChangedLine { line: string; section: string; day: string }
 
+type Row = ChangedLine & { n: string; sectionKey: string };
+
 /** A text's non-empty lines, each with its section and day. */
-function sectioned(text: string): (ChangedLine & { key: string })[] {
-  const out: (ChangedLine & { key: string })[] = [];
+function sectioned(text: string): Row[] {
+  const out: Row[] = [];
   let section = "", sectionKey = "", day = "";
   for (const raw of text.split("\n")) {
     const line = raw.trimEnd(); // a nested list item keeps its indent
     const n = normLine(line);
     if (!n) continue;
     day = dateHeading(line) || day;
-    out.push({ line, section, day, key: `${sectionKey}\n${n}` });
+    out.push({ line, section, day, n, sectionKey });
     if (isHeaderLine(line)) { section = line; sectionKey = n; }
   }
   return out;
 }
 
+/** Pairs rows of `a` and `b` with equal keys (null: never paired), each at most once. Returns the unpaired rows of each. */
+function pair(a: Row[], b: Row[], keyA: (r: Row) => string | null, keyB = keyA): [Row[], Row[]] {
+  const pool = new Map<string, Row[]>();
+  for (const r of b) { const k = keyB(r); if (k !== null) (pool.get(k) ?? pool.set(k, []).get(k)!).push(r); }
+  const used = new Set<Row>();
+  const restA = a.filter(r => { const k = keyA(r); const m = k === null ? undefined : pool.get(k)?.shift(); if (m) used.add(m); return !m; });
+  return [restA, b.filter(r => !used.has(r))];
+}
+
 /**
  * Lines only in `from` (vs `other`), counting repeats: removing one of two identical lines shows.
- * Matched within the same section first, then by text alone: a fix repeated under two classes is
- * reported in the section it changed in, and a renamed header doesn't flag every line under it.
+ * Matched within the same day and section first, then the same day: a fix repeated under two classes
+ * is reported in the section it changed in, and a renamed header doesn't flag every line under it.
+ * Never across two known, different days (a fix repeated on two days is reported on the day it
+ * changed); a line whose day is unknown on one side matches by text alone.
  */
 function onlyIn(from: string, other: string): ChangedLine[] {
-  const have = new Map<string, number>();
-  for (const o of sectioned(other)) have.set(o.key, (have.get(o.key) ?? 0) + 1);
-  const take = (counts: Map<string, number>, k: string) => {
-    const left = counts.get(k) ?? 0;
-    if (left > 0) counts.set(k, left - 1);
-    return left > 0;
-  };
-  const rest = sectioned(from).filter(f => !take(have, f.key));
-  const byText = new Map<string, number>();
-  for (const [k, left] of have) { const n = k.slice(k.indexOf("\n") + 1); byText.set(n, (byText.get(n) ?? 0) + left); }
-  return rest.filter(f => !take(byText, f.key.slice(f.key.indexOf("\n") + 1))).map(({ line, section, day }) => ({ line, section, day }));
+  let [a, b] = pair(sectioned(from), sectioned(other), r => `${r.day}\n${r.sectionKey}\n${r.n}`);
+  [a, b] = pair(a, b, r => `${r.day}\n${r.n}`);
+  [a, b] = pair(a, b, r => (r.day ? r.n : null), r => (r.day ? null : r.n)); // dated here, undated there
+  [a] = pair(a, b, r => (r.day ? null : r.n), r => r.n);                     // undated here, any day there
+  return a.map(({ line, section, day }) => ({ line, section, day }));
 }
 
 /** The lines added to and removed from an article between two versions. */

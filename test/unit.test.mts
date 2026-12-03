@@ -1348,14 +1348,15 @@ ok("geminiModels: the configured order, each model with its own settings");
   const day2 = "### December 2, 2026\n- Realms restart after 6 minutes.\n- Pets deal 5% more damage.";
   const { added, removed } = lineChanges(day1, day2);
   assert.deepEqual(removed, [{ line: "**December 1, 2026**", section: "", day: "December 1, 2026" },
-    { line: "- Realms restart after 5 minutes.", section: "**December 1, 2026**", day: "December 1, 2026" }]);
-  assert.deepEqual(added.map(c => c.day), ["December 2, 2026", "December 2, 2026"], "bold or ### dates both count; a date line's day is itself");
+    { line: "- Realms restart after 5 minutes.", section: "**December 1, 2026**", day: "December 1, 2026" },
+    { line: "- Pets deal 5% more damage.", section: "**December 1, 2026**", day: "December 1, 2026" }], "the same text on another day is that day's line (R1)");
+  assert.deepEqual(added.map(c => c.day), ["December 2, 2026", "December 2, 2026", "December 2, 2026"], "bold or ### dates both count; a date line's day is itself");
   const input: CorrectionInput = { title: "T", newTitle: null, removed, added, alerts: [{ ref: 0, title: "T", shown: day1, summary: "" }] };
   const pairs = (corrected: { from: number; to: number }[], inp = input) =>
     sanitizeVerdict({ corrected, deleted: [], new_notes: [], ignored: [], title_is_correction: false, alerts: [] }, inp)!;
   assert.deepEqual(pairs([{ from: 0, to: 0 }]).corrected, [], "a date isn't corrected into another date");
   assert.deepEqual(pairs([{ from: 1, to: 1 }]).corrected, [], "lines under different days' dates don't correct each other");
-  assert.deepEqual(pairs([{ from: 0, to: 1 }, { from: 1, to: 1 }]).newNotes, [0, 1], "their added lines are new notes");
+  assert.deepEqual(pairs([{ from: 0, to: 1 }, { from: 1, to: 1 }]).newNotes, [0, 1, 2], "their added lines are new notes");
   const sameDay = lineChanges("**December 1, 2026**\n- Realms restart after 5 minutes.", "**December 1, 2026**\n- Realms restart after 6 minutes.");
   assert.deepEqual(pairs([{ from: 0, to: 0 }], { ...input, ...sameDay }).corrected, [{ from: 0, to: 0 }], "the same day's line is still a correction");
   const undated = [{ line: "- a 5", section: "", day: "" }], dated = [{ line: "- a 6", section: "", day: "December 2, 2026" }];
@@ -1430,6 +1431,29 @@ ok("geminiModels: the configured order, each model with its own settings");
     { ...input, removed: gone, added })!;
   assert.deepEqual(trimmed.deleted, [], "a note under the newer day still marks the older day as rotated out");
   ok("a correction never crosses into another day's alert; an older day trimmed beside a newer note isn't deleted");
+}
+
+// R1: a line repeated on two days, changed on one: the diff keeps its day, from raw post text on.
+{
+  const mage = (pct: number) => `**Mage**\n- Damage increased by ${pct}%.`;
+  const before = `**December 2, 2026**\n${mage(5)}\n**December 1, 2026**\n${mage(5)}`;
+  const after = `**December 2, 2026**\n${mage(6)}\n**December 1, 2026**\n${mage(5)}`;
+  const ch = lineChanges(before, after);
+  assert.deepEqual(ch.removed, [{ line: "- Damage increased by 5%.", section: "**Mage**", day: "December 2, 2026" }]);
+  assert.deepEqual(ch.added, [{ line: "- Damage increased by 6%.", section: "**Mage**", day: "December 2, 2026" }]);
+  const input: CorrectionInput = { title: "T", newTitle: null, ...ch, alerts: [] };
+  const verdict = (corrected: boolean) => sanitizeVerdict({ corrected: corrected ? [{ from: 0, to: 0 }] : [], deleted: corrected ? [] : [0],
+    new_notes: [], ignored: [], title_is_correction: false, alerts: [] }, input)!;
+  assert.deepEqual(verdict(true).corrected, [{ from: 0, to: 0 }], "the real correction is kept");
+  const dec = (d: number) => `WoW: Forever Hotfixes - December ${d}, 2026`;
+  assert.equal(applyCorrections(mage(5), input, verdict(true), dec(2)), mage(6), "the Dec 2 alert is corrected");
+  assert.equal(applyCorrections(mage(5), input, verdict(true), dec(1)), mage(5), "the Dec 1 alert isn't");
+  assert.equal(applyCorrections(mage(5), input, verdict(false), dec(1)), mage(5), "a deletion doesn't touch Dec 1's line");
+  // The fallbacks: a renamed header within a day still matches; an undated side matches any day.
+  assert.deepEqual(lineChanges(`**December 2, 2026**\n${mage(5)}`, `**December 2, 2026**\n**Mages**\n- Damage increased by 5%.`).removed.map(c => c.line), ["**Mage**"]);
+  assert.deepEqual(lineChanges(`Intro\n- Damage increased by 5%.\n**December 2, 2026**`, `Intro\n**December 2, 2026**\n- Damage increased by 5%.`),
+    { added: [], removed: [] }, "a line moving from undated to dated isn't a change");
+  ok("a line repeated on two days and changed on one keeps its day through the diff and the correction");
 }
 
 // retitle only replaces the old title itself (or it plus an edit's suffix).

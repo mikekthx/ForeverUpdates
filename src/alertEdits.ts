@@ -13,7 +13,7 @@ import { errMessage } from "./http";
 import { buildAlertPayload, editNoticePayload, messageLink } from "./lib/discord";
 import type { Env } from "./types";
 
-interface EditRow { id: string; alert_id: string; notes: string; state: string; owner_state: string; due_at: string; attempts: number }
+interface EditRow { id: string; alert_id: string; notes: string; state: string; owner_state: string; due_at: string; attempts: number; claimed_at: string | null }
 interface EventRow { source: string; title: string; url: string; content: string; summary: string | null; created_at: string }
 interface MessageRow { message_id: string; channel_id: string }
 
@@ -74,24 +74,36 @@ export async function processAlertEdit(env: Env, id: string, attempts: number): 
   // Claim and freeze. The claim requires the notes read above, so the broadcast carries exactly the
   // claimed row's notes; a correction arriving from now on opens a new pending row. A 'sending' row
   // is claimed again once its owner edit failed (claimed_at cleared) or its lease expired.
+  // Writes to the owner's message are serialized per alert: no claim while another edit of the same
+  // alert holds a live lease, so an older job's PATCH can't land after a newer one's. (A run stalled
+  // past the lease is the known at-least-once limit: the next job may then overlap it.)
   const claimedAt = new Date().toISOString().slice(0, 23).replace("T", " ");
-  const [claim, , deliveries, reread] = await db.batch<any>([
+  const lease = `-${FANOUT_LEASE_MIN} minutes`;
+  const [claim, , deliveries, reread, currentRes] = await db.batch<any>([
     db.prepare(
       `UPDATE alert_edits SET state = 'sending', claimed_at = ?, nudged_at = datetime('now')
        WHERE id = ? AND notes = ?
          AND ((state = 'pending' AND due_at <= datetime('now'))
-              OR (state = 'sending' AND (claimed_at IS NULL OR claimed_at < datetime('now', ?))))`
-    ).bind(claimedAt, id, row.notes, `-${FANOUT_LEASE_MIN} minutes`),
+              OR (state = 'sending' AND (claimed_at IS NULL OR claimed_at < datetime('now', ?))))
+         AND NOT EXISTS (SELECT 1 FROM alert_edits o WHERE o.alert_id = alert_edits.alert_id AND o.id != alert_edits.id
+                           AND o.state = 'sending' AND o.claimed_at >= datetime('now', ?))`
+    ).bind(claimedAt, id, row.notes, lease, lease),
     ...editBroadcastStmts(db, id, row.alert_id, { alertId: row.alert_id, alert, title: event.title, notes: JSON.parse(row.notes) }, claimedAt),
-    db.prepare("SELECT * FROM alert_edits WHERE id = ?").bind(id)
+    db.prepare("SELECT * FROM alert_edits WHERE id = ?").bind(id),
+    // The alert as it is once claimed: what the owner's PATCH sends.
+    db.prepare("SELECT source, title, url, content, summary, created_at FROM events WHERE id = ?").bind(row.alert_id)
   ]);
   row = reread.results?.[0] as EditRow | undefined;
   if (!row) return {};
   if ((claim.meta?.changes ?? 0) === 0) {
-    // Not due yet, or its notes changed just now: try again then. Otherwise another run holds the
-    // claim (the delayed message and the sweeper's together, or a retry racing the sweeper) and edits
-    // the owner's channel; only a claim's holder ever does.
-    return row.state === "pending" ? { retryAfterSec: Math.max(1, Math.ceil((utcMs(row.due_at) - Date.now()) / 1000)) } : {};
+    // Not due yet: try again then. Due, or a retry whose claim was let go, but not claimed (another
+    // edit of this alert holds its lease, or the notes changed just now): in a minute, not counted as
+    // a failure. Otherwise another run holds this row's claim (the delayed message and the sweeper's
+    // together, or a retry racing the sweeper) and edits the owner's channel; only a claim's holder ever does.
+    const due = Math.ceil((utcMs(row.due_at) - Date.now()) / 1000);
+    if (row.state === "pending") return { retryAfterSec: due > 0 ? due : 60 };
+    const free = row.state === "sending" && (!row.claimed_at || utcMs(row.claimed_at) < Date.now() - FANOUT_LEASE_MIN * 60_000);
+    return free ? { retryAfterSec: 60 } : {};
   }
   if ((deliveries.meta?.changes ?? 0) > 0) await startFanout(env, [`edit:${id}`]);
   if (row.owner_state !== "pending") return {};
@@ -100,13 +112,15 @@ export async function processAlertEdit(env: Env, id: string, attempts: number): 
   const finish = (ownerState: "sent" | "skipped") =>
     db.prepare("UPDATE alert_edits SET owner_state = ?, state = 'sent' WHERE id = ?").bind(ownerState, id).run();
   if (!owner) { await finish("skipped"); return {}; }
+  const claimedEvent = currentRes.results?.[0] as EventRow | undefined;
+  const sending = claimedEvent ? alertPayload(claimedEvent) : alert;
   try {
-    await editDiscordMessage(env.DISCORD_WEBHOOK_URL, owner.message_id, alert);
-    // Another job may have corrected the alert again and PATCHed it while this request was in
-    // flight: if the alert changed since it was read, PATCH the current one once more.
+    await editDiscordMessage(env.DISCORD_WEBHOOK_URL, owner.message_id, sending);
+    // A second line of defense: if the alert was corrected again while this request was in flight,
+    // PATCH the current one once more.
     const current = await db.prepare("SELECT source, title, url, content, summary, created_at FROM events WHERE id = ?").bind(row.alert_id).first<EventRow>();
     const now = current && alertPayload(current);
-    if (now && JSON.stringify(now) !== JSON.stringify(alert)) await editDiscordMessage(env.DISCORD_WEBHOOK_URL, owner.message_id, now);
+    if (now && JSON.stringify(now) !== JSON.stringify(sending)) await editDiscordMessage(env.DISCORD_WEBHOOK_URL, owner.message_id, now);
     const guild = await ownerGuildId(env);
     const link = guild && owner.channel_id ? messageLink(guild, owner.channel_id, owner.message_id) : null;
     await postDiscord(env.DISCORD_WEBHOOK_URL, editNoticePayload(event.title, link, JSON.parse(row.notes)));
