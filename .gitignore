@@ -15,3 +15,6 @@ CLAUDE.md
 
 # Local only: implementation plans and design specs.
 docs/
+
+# Local only: superpowers plugin files.
+.superpowers/
