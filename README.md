@@ -18,7 +18,13 @@ It runs on Cloudflare's free tier (Workers, D1, Queues and Workers AI) and Gemin
   - Hotfix posts and articles are checked every 15 minutes for 21 days.
   - Operational Blue Post threads, and any thread whose opening post alerted, are checked every 15 minutes for 7 days.
   - Relevant news articles are checked hourly for 21 days.
-  - An edit alerts only if it adds a line of at least 40 characters. In a long article, the model sees the added lines with their section headers, so an addition near the bottom isn't cut off.
+  - An edit alerts only if it adds a line of at least 40 characters. In a long article, the model sees the added lines with their section headers, so an addition near the bottom isn't cut off. Its alert is titled "(updated)".
+- **Fixing sent alerts.** Every post or article that alerted is checked every 15 minutes for 48 hours.
+  - Any change to its text or title goes to Gemini. Gemini sorts the change into corrections (a number, name or time fixed), deleted lines, new notes and nothing.
+  - **Corrections and deletions:** the alert is edited in place, in every channel that got it, with the corrected title, text and a fresh TL;DR. Then a short "✏️ Edit:" message links to it and says what changed. It mentions no one. Corrections within 10 minutes of each other share one edit.
+  - **New notes:** they alert as usual.
+  - **If Gemini is down:** the correction waits until Gemini is back. An urgent new line still alerts after at most 10 minutes.
+  - **What is never treated as a correction:** a hotfix thread renamed for a later day, and older days' notes rotating out of the hotfix article.
 
 ## Setup
 
@@ -76,6 +82,16 @@ You need Node 20 or later, a Cloudflare account (the free plan is fine), a [Gemi
 npx wrangler d1 execute forever-updates --remote --file=./schema.sql
 npx wrangler deploy
 ```
+
+`schema.sql` can't add a column to a table that already exists. When a version adds one, it comes with a one-time file in `migrations/`. Apply that file once, check it, then deploy. For alert edits (December 2026):
+
+```powershell
+npx wrangler d1 execute forever-updates --remote --file=./migrations/2026-12-02-alert-edits.sql
+npx wrangler d1 execute forever-updates --remote --command "PRAGMA table_info(documents)"   # lists listing_title
+npx wrangler deploy
+```
+
+Don't run a migration file twice: its `ALTER TABLE` fails the second time. If an earlier run failed partway, the `CREATE … IF NOT EXISTS` statements are safe to repeat. Run whatever didn't apply.
 
 If `d1 execute --remote` is refused (for example with error 7403), paste the SQL statements from `schema.sql` into the D1 console in the Cloudflare dashboard (Storage & databases → D1 → your database → Console) instead.
 
