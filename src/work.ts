@@ -28,7 +28,7 @@ import { fingerprintEdit, fingerprintNew } from "./lib/fingerprint";
 import { titleWithLeadDate, isNewsCopyExcerpt, newsPointerArticleId, postText } from "./lib/forum";
 import { articleProbe, extractArticleFullText, extractArticleTitle } from "./lib/news";
 import { shortHash, splitVideoLine, VIDEO_LINE_RE } from "./lib/text";
-import { clipMarkdown, escapeMarkdown, stripMarkdown } from "./lib/markdown";
+import { clipMarkdown, escapeMarkdown, stripMarkdown, unmarkTables, withoutTableMarks } from "./lib/markdown";
 import { postIdFromKey, postProbe } from "./poller";
 import { wantedNewsTitle } from "./sources";
 import type { DocRow, Env, WorkMessage } from "./types";
@@ -131,7 +131,7 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
       newsArticleId: doc.kind === "post" && isNewsCopyExcerpt(doc.title, doc.excerpt) ? "" : undefined
     };
   }
-  const text = clipMarkdown(page.text, BODY_MAX);
+  const text = page.text.length > BODY_MAX ? clipMarkdown(withoutTableMarks(page.text), BODY_MAX) : page.text;
   // News titles follow Blizzard's listing (the poller); a forum thread's is set once, when first seen.
   const base = page.title ?? doc.title;
   const title = doc.kind === "post" && HOTFIX_TITLE.test(base) ? titleWithLeadDate(base, text) : base;
@@ -184,13 +184,13 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
       held = { added: JSON.stringify(changes.added), removed: JSON.stringify(changes.removed) };
       event = {
         // The id hashes the removed lines too, so two different deletions are two changes.
-        id: `${key}@${shortHash(addedLines.join("\n") + "\n\u0000\n" + removedLines.join("\n"))}`,
+        id: `${key}@${shortHash(unmarkTables(addedLines.join("\n") + "\n\u0000\n" + removedLines.join("\n")))}`, // (IDs hash the text without table marks, as before them)
         kind: "edit", title: `${title} (updated)`, content,
         // Only the added lines, as for any edit, so new notes match their forum copy; all changed lines when nothing is new.
         fingerprint: await fingerprintEdit(title, added.length ? added : [...addedLines, ...removedLines])
       };
     } else {
-      event = { id: `${key}@${shortHash(added.join("\n"))}`, kind: "edit", title: `${title} (updated)`, content, fingerprint: await fingerprintEdit(title, added) };
+      event = { id: `${key}@${shortHash(unmarkTables(added.join("\n")))}`, kind: "edit", title: `${title} (updated)`, content, fingerprint: await fingerprintEdit(title, added) };
     }
   }
 

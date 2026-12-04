@@ -1,7 +1,7 @@
 /** Discord payload builders (pure; sending lives in src/discord.ts). */
 
 import { UPDATE_MARKER, updateFocus } from "./diff";
-import { cutMarkdown, escapeMarkdown, inlineMarkdown, isRule, linkUrl, stripMarkdown } from "./markdown";
+import { cutMarkdown, escapeMarkdown, inlineMarkdown, isRule, linkUrl, stripMarkdown, tableRows, withoutTableMarks } from "./markdown";
 import { clip, localTimes, splitVideoLine, timeTags } from "./text";
 
 export interface DigestRow {
@@ -72,7 +72,7 @@ function joinPost(lines: string[], aboveHeading: "\n" | "\n\n"): string {
   const kind = (l: string) => (/^> /.test(l) ? ">" : /^[ \t]*(?:-|\d+\.) /.test(l) ? "-" : /^#{1,3} /.test(l) || sectionTitle(l) ? "#" : "");
   const item = (l: string) => /^> [ \t]*(?:-|\d+\.) /.test(l);
   // In a quote, a line after a list item gets an empty quote line: Discord mobile runs it into the item.
-  const sep = (prev: string, l: string) => (kind(prev) === ">" && kind(l) === ">" && item(prev) && !item(l) ? "\n> \n"
+  const sep = (prev: string, l: string) => (kind(prev) === ">" && kind(l) === ">" && item(prev) && !item(l) && l !== "> " ? "\n> \n"
     : kind(prev) === "#" || (kind(l) && kind(l) !== "#" && kind(l) === kind(prev)) ? "\n" : kind(l) === "#" ? aboveHeading : "\n\n");
   return lines.map((l, i) => (i ? sep(lines[i - 1], l) : "") + l).join("");
 }
@@ -85,7 +85,9 @@ export function cutAtSentence(text: string, max: number): { text: string; cut: b
 /** The post text to show: for an edited post, the lines that were added (with their headers). */
 function shownText(content: string): string {
   const focus = updateFocus(content ?? "");
-  return (focus ? focus.shown : content ?? "").trim();
+  // An edit shows only some cells of a table (the new ones and the headers), which rows can't be
+  // rebuilt from: its cells stay lines, as they're stored.
+  return (focus ? withoutTableMarks(focus.shown) : content ?? "").trim();
 }
 
 /**
@@ -119,7 +121,11 @@ function postLines(text: string, title: string): string[] {
   const words = (s: string) => ` ${s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()} `;
   const titleWords = words(title.replace(/ \((?:edited|updated)\)$/, "")); // not the suffix an edit's title gets
   let leading = true;
-  const kept = text.split("\n").map(l => l.trimEnd()).filter(l => {
+  // Table rows joined first. (The empty quote line between two quotes keeps its space: it's "> ",
+  // which Discord reads as a quote; it isn't a first line, so leading lines may still be dropped after it.)
+  // (A trim elsewhere can leave it a bare ">": still the empty quote line, never a literal one, which is "\>".)
+  const kept = tableRows(text.split("\n")).map(l => (l.trim() === ">" ? "> " : l.trimEnd())).filter(l => {
+    if (l === "> ") return true;
     if (!l.trim() || (leading && isRule(l))) return false; // (a rule under a heading dropped here)
     const shown = stripMarkdown(l.replace(/^#{1,3} /, "")).trim();
     const date = /^[A-Z][a-z]+ \d{1,2}, \d{4}$/.test(shown) && title.includes(shown);
@@ -127,8 +133,18 @@ function postLines(text: string, title: string): string[] {
     if (!date && !heading) leading = false;
     return !date && !heading;
   });
-  // A rule a dropped date left next to another rule, or last, goes too.
-  return kept.filter((l, i) => !isRule(l) || (i + 1 < kept.length && !isRule(kept[i + 1])));
+  // One pass over what's left: a rule a dropped date left next to another rule, or last, goes too;
+  // an empty quote line stays only between two lines of quoted text (never two in a row).
+  const quoted = (l: string | undefined) => !!l && l.startsWith("> ") && l !== "> " && !isRule(l);
+  const out: string[] = [];
+  for (const l of kept) {
+    if (l === "> ") { if (quoted(out.at(-1))) out.push(l); continue; }
+    if (out.at(-1) === "> " && !quoted(l)) out.pop();
+    if (isRule(l) && out.length && isRule(out.at(-1)!)) continue;
+    out.push(l);
+  }
+  while (out.length && (out.at(-1) === "> " || isRule(out.at(-1)!))) out.pop();
+  return out;
 }
 const linkText = (title: string) => escapeMarkdown(clip(title.replace(/[[\]]/g, "").replace(/\s+/g, " ").trim(), 200));
 /** Where a sent message is, for a link to it. */
@@ -242,7 +258,8 @@ export function buildDigestMessage(rows: DigestRow[], opts: { extra?: number; th
   const count = rows.length + extra;
   const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
   // Each line without its heading, list or quote prefix, to run together into one paragraph.
-  const bodyOf = (text: string) => text.split("\n").map(l => inlineMarkdown(l.trim())).filter(l => l && !isRule(l)).join("\n");
+  // (Prefix first, then trim: "> " is the empty quote line between two quotes, which trims to ">".)
+  const bodyOf = (text: string) => tableRows(text.split("\n")).map(l => inlineMarkdown(l).trim()).filter(l => l && l !== ">" && !isRule(l)).join("\n");
   const found = [...groupByThread(rows)].map(([key, posts]) => {
     const r = posts[0];
     const news = r.source === "Blizzard News";

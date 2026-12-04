@@ -3,6 +3,7 @@
 import { EDIT_NOTE_CHARS } from "../config";
 import { type ChangedLine, isHeaderLine, normLine, updateFocus } from "./diff";
 import { dateHeading, titleDateMs } from "./forum";
+import { hasTableMarks, unmarkTables, withoutTableMarks } from "./markdown";
 import { clip } from "./text";
 
 export interface CorrectionInput {
@@ -88,16 +89,23 @@ export function applyCorrections(content: string, input: CorrectionInput, v: Cor
     if (i >= 0) taken.add(i);
     return i;
   };
+  const touched: number[] = [];
   for (const c of v.corrected) {
     const i = find(input.removed[c.from]);
-    if (i >= 0) lines[i] = (lines[i].startsWith("[NEW] ") ? "[NEW] " : "") + input.added[c.to].line;
+    if (i >= 0) { touched.push(i); lines[i] = (lines[i].startsWith("[NEW] ") ? "[NEW] " : "") + input.added[c.to].line; }
   }
   const drop = new Set(v.deleted.map(d => find(input.removed[d])));
-  return lines.filter((_, i) => !drop.has(i)).join("\n");
+  const out = lines.filter((_, i) => !drop.has(i)).join("\n");
+  // A changed table line can take a row's start with it, so rows can't be rebuilt: the table shows as lines.
+  const table = [...touched, ...drop].some(i => i >= 0 && hasTableMarks(bodies[i])) || touched.some(i => hasTableMarks(lines[i]));
+  return table ? unmarkTables(out) : out;
 }
 
-/** What an alert shows of its stored content. */
-export const shownText = (content: string): string => updateFocus(content)?.shown ?? content;
+/** What an alert shows of its stored content (an edit's table cells as lines, as buildAlertPayload shows them). */
+export const shownText = (content: string): string => {
+  const focus = updateFocus(content);
+  return focus ? withoutTableMarks(focus.shown) : content;
+};
 
 /** Marked text where only the given lines stay [NEW]. */
 export function remarkNewNotes(marked: string, newNoteLines: string[]): string {

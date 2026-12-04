@@ -4,7 +4,8 @@ import { dateHeading } from "./forum";
 import { stripMarkdown } from "./markdown";
 
 /** Lines are compared as the text they show: a change of formatting or link address alone isn't new text. */
-export const normLine = (l: string) => stripMarkdown(l).replace(/\s+/g, " ").trim().toLowerCase();
+// (">" is the empty quote line between two quotes, after a trimEnd: no text.)
+export const normLine = (l: string) => (l.trim() === ">" ? "" : stripMarkdown(l).replace(/\s+/g, " ").trim().toLowerCase());
 
 /**
  * Compares two versions of an article. Returns the lines that are new, and the new text with
@@ -99,7 +100,8 @@ export function focusEdit(content: string, max: number): string {
 
 /** A markdown heading, or a line (list item too) that is only bold text: "**Classes**", "- **Hunter**". */
 export function isHeaderLine(line: string): boolean {
-  return /^\s*(?:#{1,6}\s+\S.*|(?:[-*]\s+|\d+\.\s+)?\*\*[^*]+\*\*:?\s*)$/.test(line);
+  // (Without tableRows' marks: a bold table cell reads as a header, as it did before them.)
+  return /^\s*(?:#{1,6}\s+\S.*|(?:[-*]\s+|\d+\.\s+)?\*\*[^*]+\*\*:?\s*)$/.test(line.replace(/[\u2062-\u2064]/g, ""));
 }
 
 /**

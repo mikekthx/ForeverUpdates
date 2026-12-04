@@ -10,6 +10,11 @@
 import { decodeEntities, dropHidden, dropQuoteBlocks, tagAttrs, TAG_NAME_RE, tokenize } from "./text";
 
 const ZWSP = String.fromCharCode(0x200b);
+// Invisible marks htmlToMarkdown leaves for tableRows (a row's start, a <td>, a <th>); stripMarkdown drops them.
+const ROW_MARK = "\u2062", CELL_MARK = "\u2063", HEAD_MARK = "\u2064";
+const MARKS_RE = /[\u2062-\u2064]/g;
+const MARKS_TEST = /[\u2062-\u2064]/;
+const CELLS_TEST = /[\u2063\u2064]/;
 // A URL as Discord's autolinker reads it: up to a space or "<" ("<" and ">" also end it here), without
 // the punctuation that ends a sentence after it. It's written as <url>, which Discord links and ends
 // exactly at the ">", so nothing after it (text, markers, "…") can run into it.
@@ -26,7 +31,7 @@ const STRIP_RE = new RegExp([
   `(${BARE_URL_RE.source})`,
   "(`+)([\\s\\S]*?)\\4", // inline code (groups 4, 5)
   /\](?:\([^)\s]*\)?)?/.source,
-  `[*_~|[${ZWSP}]+`,
+  `[*_~|[${ZWSP}\u2062-\u2064]+`,
   "`" // a backtick a cut left without its pair (after the inline-code alternative, so code is read first)
 ].join("|"), "gi");
 
@@ -63,6 +68,7 @@ function escapeLineStarts(s: string): string {
  * fake a link, and `<t:…>`, `<#…>` or `<:emoji:…>` codes show as typed), and URLs as <url>.
  */
 export function escapeMarkdown(s: string): string {
+  s = s.replace(MARKS_RE, ""); // (tableRows' marks can't come from source text: they'd fake a table)
   let out = "", at = 0;
   for (const [a, b] of urlRanges(s)) { out += escapeInline(s.slice(at, a)) + `<${s.slice(a, b)}>`; at = b; }
   return escapeLineStarts(out + escapeInline(s.slice(at)));
@@ -99,7 +105,8 @@ export const isRule = (line: string) => RULE_RE.test(line);
  * An address safe inside a markdown link's "(…)", also inside other formatting: Discord matches an
  * outer "||", "__", "~~" or "**" before the link inside it, so those characters are encoded too.
  */
-export const linkUrl = (url: string) => url.replace(/[\\`()\s<>_*~|]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"));
+export const linkUrl = (url: string) => url.replace(/[\\`()\s<>_*~|]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"))
+  .replace(MARKS_RE, encodeURIComponent); // a table mark in an address can't fake a table row
 
 
 const sameFmts = (a: Fmt[], b: Fmt[]) => a.length === b.length && a.every((f, i) => f.open === b[i].open && f.close === b[i].close);
@@ -161,7 +168,12 @@ function renderLine(runs: Run[]): string {
   let open: Fmt[] = [];
   let ws = false;
   for (const run of splitUrls(mergeRuns(runs))) {
-    const m = run.text.match(/^(\s*)([\s\S]*?)(\s*)$/)!;
+    // The run's leading space, text and trailing space, found by scanning: a regex backtracks on a long run of spaces.
+    const t = run.text;
+    let a = 0, b = t.length;
+    while (a < b && /\s/.test(t[a])) a++;
+    while (b > a && /\s/.test(t[b - 1])) b--;
+    const m = [t, t.slice(0, a), t.slice(a, b), t.slice(b)];
     const fmts = run.fmts;
     let k = 0; // formatting already open that this run keeps
     while (k < open.length && k < fmts.length && open[k].open === fmts[k].open && open[k].close === fmts[k].close) k++;
@@ -184,6 +196,53 @@ function renderLine(runs: Run[]): string {
   }
   out += open.slice().reverse().map(f => f.close).join("");
   return out.trim();
+}
+
+/**
+ * htmlToMarkdown's text without tableRows' marks and the empty quote lines between quotes: exactly the
+ * text it gave before them. A body too long to store whole is clipped as this, so the cut falls where
+ * it did (the marks would take room) and a stored baseline doesn't change. Its tables aren't joined.
+ */
+export function withoutTableMarks(md: string): string {
+  return unmarkTables(md).split("\n").filter(l => l !== "> ").join("\n");
+}
+
+/** Text without tableRows' marks (its tables show as lines, a cell to a line). */
+export const unmarkTables = (s: string) => s.replace(MARKS_RE, "");
+export const hasTableMarks = (s: string) => MARKS_TEST.test(s);
+
+/**
+ * Table rows as lines (Discord has no tables), from the marks htmlToMarkdown leaves: lines of a row
+ * become one line, a row of two cells as "**key** — value" (a header row of two cells is dropped: the
+ * text above the table names it, "Region / Reset Time" under "Raid Reset Timing"), any other with
+ * its cells joined by " · ". A cell line is any line with a mark; the row ends at a line without one,
+ * so a cell's second paragraph is a line of its own. Other lines pass through, without marks. Linear.
+ */
+export function tableRows(lines: string[]): string[] {
+  const out: string[] = [];
+  let row: { quote: string; text: string } | null = null;
+  const end = () => {
+    if (!row) return;
+    const parts = row.text.split(/[\u2063\u2064]/);
+    const lead = parts.shift()!.replace(MARKS_RE, "").trim(); // text before the first cell (none, normally)
+    const cells = (lead ? [lead] : []).concat(parts.map(p => p.replace(MARKS_RE, "").trim()));
+    const filled = cells.filter(Boolean);
+    const header = !row.text.includes(CELL_MARK);
+    const body = cells.length === 2 && filled.length === 2
+      ? (header ? "" : `${filled[0].includes("**") ? filled[0] : `**${filled[0]}**`} — ${filled[1]}`)
+      : filled.join(" · ");
+    if (body) out.push(row.quote + escapeLineStarts(body));
+    row = null;
+  };
+  for (const line of lines) {
+    if (!MARKS_TEST.test(line)) { end(); out.push(line); continue; }
+    const quote = line.startsWith("> ") ? "> " : "";
+    const text = line.slice(quote.length).replace(/^(?:#{1,3} |[ \t]*(?:-|\d+\.) )/, ""); // a heading or item in a cell is its text
+    if (row && !text.includes(ROW_MARK)) row.text += " " + text; // (a cell's next line is words apart)
+    else { end(); row = { quote, text }; }
+  }
+  end();
+  return out;
 }
 
 /** HTML → Discord markdown. dropQuotes removes Discourse quote blocks (player text a blue is replying to). */
@@ -210,9 +269,33 @@ export function htmlToMarkdown(html: string, opts: { dropQuotes?: boolean } = {}
     return cached;
   };
   const add = (text: string) => runs.push({ text, fmts: fmts() });
+  // Marks for tableRows: a row's start, then each cell's (td or th), pending until the cell's text. They
+  // only ever go before a finished line (the marks of the cell its text starts) or after one (a row's
+  // empty last cells), never inside, so the line is rendered exactly as without them and removing
+  // them gives the old text: no edit, same fingerprint, same clip. A cell whose text joins a line
+  // already begun (cells without a paragraph of their own) stays part of that line.
+  let mark = "";
+  let lineMark = "", lineHasText = false;
+  let rowStart = Infinity; // lines.length when the open row began (none open: Infinity)
+  // A row's end: its line is finished, then the marks of its empty last cells go at the end of the
+  // row's last line, so it has all its cells. Never a line of their own, nor on a line before the row
+  // or a rule (which must stay a rule); and after the text's own trim, so the text is as before.
+  const rowEnd = () => {
+    const tail = mark;
+    mark = "";
+    flush();
+    if (CELLS_TEST.test(tail) && lines.length > rowStart && !isRule(lines[lines.length - 1])) lines[lines.length - 1] += tail;
+    rowStart = Infinity;
+  };
+  // A new blockquote right after another: an empty quote line between them, so they don't run together.
+  let quoteGap = false;
   const flush = () => {
-    const line = escapeLineStarts(renderLine(runs));
+    const text = escapeLineStarts(renderLine(runs));
+    // (A rule stays a rule: a cell of only "─" gets no marks.)
+    const line = text && lineMark && !isRule(text) ? lineMark + text : text;
     runs = [];
+    lineMark = "";
+    lineHasText = false;
     if (!line) return;
     // One pass over the stack, copying nothing (this runs for every line).
     let quote = "", h: El | undefined, items = 0, item: El["item"];
@@ -224,7 +307,11 @@ export function htmlToMarkdown(html: string, opts: { dropQuotes?: boolean } = {}
     // Discord shows no heading inside a list item.
     let prefix = h && !items ? "#".repeat(Math.min(3, Number(h.name[1]))) + " " : "";
     if (item?.first) { prefix = "  ".repeat(items - 1) + item.marker + prefix; item.first = false; }
-    lines.push(quote + prefix + line);
+    // (Not next to a rule: it already sets the quote apart, and a last rule is dropped.)
+    const out = quote + prefix + line;
+    if (quoteGap && quote && lines.at(-1)?.startsWith("> ") && !isRule(out) && !isRule(lines.at(-1)!)) lines.push("> ");
+    quoteGap = false;
+    lines.push(out);
   };
 
   for (let i = 0; i < parts.length; i++) {
@@ -232,7 +319,16 @@ export function htmlToMarkdown(html: string, opts: { dropQuotes?: boolean } = {}
     if (i % 2 === 0) {
       if (!part) continue;
       // A line break in the text is a new line, as in htmlToText (and JSON-LD bodies are plain text).
-      decodeEntities(part).split("\n").forEach((l, j) => { if (j) flush(); add(l.replace(/\s+/g, " ")); });
+      decodeEntities(part).split("\n").forEach((l, j) => {
+        if (j) flush();
+        const text = l.replace(/\s+/g, " ").replace(MARKS_RE, ""); // (the source's own marks would fake a table)
+        if (text.trim()) {
+          if (mark && !lineHasText) lineMark += mark; // the line starts with this cell's text
+          mark = "";
+          lineHasText = true;
+        }
+        add(text);
+      });
       continue;
     }
     const m = TAG_NAME_RE.exec(part);
@@ -241,26 +337,38 @@ export function htmlToMarkdown(html: string, opts: { dropQuotes?: boolean } = {}
     const name = m[2].toLowerCase();
     if (name === "br") { flush(); continue; }
     const block = BLOCK.has(name);
+    if (name === "tr" && !closing) rowEnd(); // (the previous row's </tr> can be left out)
     if (closing) {
       let at = stack.length - 1, blockInside = false;
       for (; at >= 0 && stack[at].name !== name; at--) blockInside ||= BLOCK.has(stack[at].name);
-      if (at < 0) { if (block) flush(); else if (!JOIN.has(name) && !MARK[name]) add(" "); continue; }
+      // (A stray </tr> or </table>, or one past the depth cap, still ends the row.)
+      if (at < 0) { if (name === "tr" || name === "table") rowEnd(); else if (block) flush(); else if (!JOIN.has(name) && !MARK[name]) add(" "); continue; }
+      // A closing tag that ends a row or a table (</tr>, </table>, or a </div> around an unclosed one).
+      for (let k = at; k < stack.length; k++) if (stack[k].name === "tr" || stack[k].name === "table") { rowEnd(); break; }
       if (block || blockInside) flush();
       stack.length = at;
       if (!block && !JOIN.has(name) && !MARK[name]) add(" ");
       continue;
     }
+    if (name === "tr") mark = ROW_MARK;
+    if (name === "td" || name === "th") mark += name === "th" ? HEAD_MARK : CELL_MARK;
     if (block) {
       flush();
+      if (name === "tr") rowStart = lines.length;
+      if (name === "blockquote" && !stack.some(e => e.name === "blockquote")) quoteGap = true;
       // End tags HTML lets you leave out: a block ends an open <p>, and an <li> the previous one.
       const last = (f: (e: El) => boolean) => { for (let k = stack.length - 1; k >= 0; k--) if (f(stack[k])) return k; return -1; };
       const inner = last(e => BLOCK.has(e.name));
       if (inner >= 0 && stack[inner].name === "p") stack.splice(inner, 1); // its open link or bold goes on
       const li = last(e => e.name === "li");
-      if (name === "li" && li >= 0 && li > last(e => !!e.list)) stack.length = li;
+      if (name === "li" && li >= 0 && li > last(e => !!e.list)) {
+        if (stack.slice(li).some(e => e.name === "tr" || e.name === "table")) rowEnd(); // the next item isn't a cell
+        stack.length = li;
+      }
       // Only between lines: none first, none twice in a row (none last: see below).
       if (name === "hr" && lines.length && !isRule(lines.at(-1)!)) {
         lines.push((stack.some(e => e.name === "blockquote") ? "> " : "") + RULE);
+        quoteGap = false; // a rule starting a quote already sets it apart
       }
     }
     const a = tagAttrs(part);
@@ -290,7 +398,7 @@ export function htmlToMarkdown(html: string, opts: { dropQuotes?: boolean } = {}
     if (!VOID.has(name) && stack.length < 40) stack.push(el);
     if (!block && !JOIN.has(name) && !MARK[name] && !el.fmt) add(" ");
   }
-  flush();
+  rowEnd(); // (also flushes)
   if (lines.length && isRule(lines.at(-1)!)) lines.pop();
   return lines.join("\n");
 }

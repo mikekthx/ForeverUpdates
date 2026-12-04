@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { clip, decodeEntities, firstYoutubeLink, htmlToText, localTimes, normalizeText, timeTags, tokenize } from "../src/lib/text.ts";
-import { clipMarkdown, cutMarkdown, escapeMarkdown, htmlToMarkdown, plainLine, RULE, stripMarkdown } from "../src/lib/markdown.ts";
+import { clipMarkdown, cutMarkdown, escapeMarkdown, htmlToMarkdown, plainLine, RULE, stripMarkdown, tableRows, withoutTableMarks } from "../src/lib/markdown.ts";
 import { balanced as lineBalanced } from "./balanced.mts";
 import { parseNewsListing, extractArticleTitle, titleFromSlug, extractArticleFullText, articleProbe } from "../src/lib/news.ts";
-import { focusEdit, lineChanges, markAddedLines, updateFocus, UPDATE_MARKER } from "../src/lib/diff.ts";
+import { focusEdit, lineChanges, isHeaderLine, markAddedLines, normLine, updateFocus, UPDATE_MARKER } from "../src/lib/diff.ts";
 import { pickForeverCategories, flattenCategoryList, parseTracker, parseSearch, newsPointerArticleId, postText, isNewsCopyExcerpt, titleWithLeadDate, titleDateMs } from "../src/lib/forum.ts";
 import { heuristicClassify, sanitizeClassification } from "../src/lib/classify.ts";
 import { parseRoleInput, readOAuthWebhook, roleNoticePayload, welcomePayload, withRole, webhookUrl } from "../src/lib/discord.ts";
 import { htmlEscape, landingPage, managePage, messagePage } from "../src/lib/pages.ts";
 import { buildDigestMessage, buildAlertPayload, cutAtSentence, shortLink, threadKey, embedTextLength, DISCORD_EMBED_TOTAL_LIMIT, DIGEST_BLUE_POST_COLOR, DIGEST_NEWS_COLOR, ALERT_COLOR, ICON_ALERT, ICON_BLUE_POST, ICON_NEWS } from "../src/lib/discord.ts";
-import { type CorrectionInput, applyCorrections, remarkNewNotes, retitle, sanitizeVerdict } from "../src/lib/corrections.ts";
+import { type CorrectionInput, applyCorrections, remarkNewNotes, retitle, sanitizeVerdict, shownText } from "../src/lib/corrections.ts";
 import { editNoticePayload, messageLink } from "../src/lib/discord.ts";
 import { fingerprintNew, fingerprintEdit } from "../src/lib/fingerprint.ts";
 import { DiscordError } from "../src/discord.ts";
@@ -392,7 +392,11 @@ for (const html of [`<b><code>x** [fake](https://evil.example) &lt;t:0&gt;</code
     // Many links to one article, each with its own text (generated: they must differ).
     (len: number) => Array.from({ length: (len / 40) | 0 }, (_, i) => `<a href="/en-us/article/1/x">segment-${i}</a>`).join(""),
     // Gemini: each <hr> re-read a huge line of "─" to see if it was already a rule.
-    (len: number) => "<p>" + "─".repeat(len / 2) + "</p>" + "<hr>".repeat(len / 8)
+    (len: number) => "<p>" + "─".repeat(len / 2) + "</p>" + "<hr>".repeat(len / 8),
+    // Tables (tableRows' marks): rows without end tags, empty cells, one row of many cell lines, breaks in a cell, adjacent quotes.
+    "<tr><td>x", "<td>", "<tr><td>", "<td><p>x", "<tr><td>a<br>", "<blockquote>x</blockquote>", (len: number) => "<table><tr><td>a" + "<br>".repeat(len / 4),
+    // Gemini: spaces then a mark (or text) in one run made renderLine's regex backtrack.
+    (len: number) => "<table><tr><td>a" + "<td>".repeat(len / 4) + "</tr></table>", (len: number) => "<td>a" + "<td>".repeat(len / 4) + "b"
   ];
   const all = async (bad: string) => {
     const page = `<html><body><main><article>${"<p>Body text.</p>".repeat(20)}${bad}</article></main></body></html>`;
@@ -400,7 +404,7 @@ for (const html of [`<b><code>x** [fake](https://evil.example) &lt;t:0&gt;</code
     await articleProbe(page);
     parseNewsListing(page);
     extractArticleTitle(page);
-    htmlToMarkdown(bad, { dropQuotes: true });
+    tableRows(htmlToMarkdown(bad, { dropQuotes: true }).split("\n"));
     htmlToText(bad, { dropQuotes: true });
     firstYoutubeLink(bad);
   };
@@ -494,7 +498,7 @@ assert.equal(cutAtSentence("Intro.\n\n## Classes\n\n### Druid\n\n" + "Long bulle
 {
   let seed = 7;
   const rnd = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) % n);
-  const inline = ["b", "strong", "i", "em", "u", "s", "del", "code", "span", "a"], blocks = ["p", "li", "h2", "h3", "blockquote", "div", "ul", "ol"];
+  const inline = ["b", "strong", "i", "em", "u", "s", "del", "code", "span", "a"], blocks = ["p", "li", "h2", "h3", "blockquote", "div", "ul", "ol", "table", "tr", "td", "th"];
   const words = ["word", "**", "_x_", "[a](https://e.com)", "<t:0:R>", "# h", "#", "> q", ">>>", "- l", "-", "1. n", "1.", "`", "||s||",
     "https://e.com/a_b", "https://e.com/a__b", "x.", "~~", "\\", "]", "[", "@everyone", "C:\\", "a[0]", "#WoWForever", "https://e.com/foo__", "https://e.com/~user", "https://e.com/(x)", "https://x", "HTTPS://E.com/x", "https://", "http:"];
   const hrefs = ["x", "a`b", "a)b", "a\\b", "a||b", "a__b"];
@@ -518,6 +522,8 @@ assert.equal(cutAtSentence("Intro.\n\n## Classes\n\n### Druid\n\n" + "Long bulle
     const html = gen(0), md = htmlToMarkdown(html);
     assert.equal(stripMarkdown(md).replace(/\s+/g, ""), htmlToText(html).replace(/\s+/g, ""), html);
     assert.ok(balanced(md), `unbalanced: ${html} → ${md}`);
+    const shown = tableRows(md.split("\n")).join("\n");
+    assert.ok(balanced(shown) && !/[\u2062-\u2064]/.test(shown), `table rows: ${html} → ${shown}`);
     assert.ok(!/(^|[^\\])</.test(md.replace(/`[^`\n]*`|<https?:\/\/[^\s<>]*>/gi, "")), `unescaped "<" (not a <url>): ${md}`);
     // Outside a <url> (and code) Discord finds nothing to autolink, so no URL can run into what follows.
     assert.ok(!/https?:\/\//i.test(md.replace(/`[^`\n]*`|<https?:\/\/[^\s<>]*>|(?<!\\)\]\([^)\s]*\)/gi, "")), `a bare "://": ${md}`);
@@ -551,6 +557,127 @@ assert.equal(stripMarkdown("Use `a[0` and ||sec __u"), "Use a[0 and sec u");
 assert.equal(clipMarkdown("**one**\n**two words here**", 15), "**one**\ntwo …");
 assert.equal(clipMarkdown("[NEW] **a b c d e f**", 12), "[NEW] a b …", "an edit's [NEW] mark survives the cut");
 ok("htmlToMarkdown keeps Discord-supported formatting; stripMarkdown / plainLine / clipMarkdown");
+
+// Tables (Discord has none): a row is a line, "**key** — value" for two cells; adjacent quotes get an empty quote line between them.
+{
+  const resets = `<blockquote><h4><strong>Raid Reset Timing</strong></h4><p>Weekly.</p><table class="table table-stacked">
+    <thead><tr><th><p><strong>Region</strong></p></th><th><p><strong>Reset Time</strong></p></th></tr></thead>
+    <tbody><tr><td><p>North America/LatAm</p></td><td><p>Tuesdays at 7:00 am PST</p></td></tr>
+    <tr><td><p><em>Korea</em></p></td><td><p>Thursdays at 8:00 am KST</p></td></tr></tbody></table></blockquote>
+    <blockquote><p><strong>The Barrow Deeps</strong></p><ul><li>Level: 60</li></ul></blockquote>
+    <blockquote><p><strong>Hyjal Summit</strong></p></blockquote><p>After.</p><blockquote><p>Alone.</p></blockquote>`;
+  const md = htmlToMarkdown(resets);
+  // Shown: rows joined, the two-cell header dropped, quotes apart.
+  assert.deepEqual(tableRows(md.split("\n")), [
+    "> ### **Raid Reset Timing**", "> Weekly.",
+    "> **North America/LatAm** — Tuesdays at 7:00 am PST", "> ***Korea*** — Thursdays at 8:00 am KST",
+    "> ", "> **The Barrow Deeps**", "> - Level: 60", "> ", "> **Hyjal Summit**", "After.", "> Alone."
+  ]);
+  // Stored: the same text as before tables were joined (the previous extractor's output), so a baseline
+  // saved before is no edit and a crosspost keeps its fingerprint: the marks and empty quote lines are no text.
+  const before = ["> ### **Raid Reset Timing**", "> Weekly.", "> **Region**", "> **Reset Time**", "> North America/LatAm", "> Tuesdays at 7:00 am PST",
+    "> *Korea*", "> Thursdays at 8:00 am KST", "> **The Barrow Deeps**", "> - Level: 60", "> **Hyjal Summit**", "After.", "> Alone."].join("\n");
+  assert.equal(stripMarkdown(md).split("\n").filter(Boolean).join("\n"), stripMarkdown(before));
+  assert.deepEqual([markAddedLines(before, md).added, markAddedLines(md, before).added, markAddedLines(md, md).added], [[], [], []]);
+  assert.deepEqual(lineChanges(before, md), lineChanges(md, md));
+  const long = (s: string) => `<tr><td><p>${s} region</p></td><td><p>${s} resets every week at seven in the morning</p></td></tr>`;
+  const html2 = `<table>${["North", "South", "East"].map(long).join("")}</table>`;
+  assert.equal(await fingerprintNew("T", htmlToMarkdown(html2)), await fingerprintNew("T", htmlToMarkdown(html2).replace(/[\u2062-\u2064]/g, "")));
+  assert.equal(isHeaderLine("\u2062\u2064**Region**"), true, "a bold cell is a header line, as before");
+  // Other shapes (cells split only where each starts its own line): 3+ cells joined with the header kept; omitted </td> and </tr>; an empty corner cell; text outside a cell kept.
+  const rows = (html: string) => tableRows(htmlToMarkdown(html).split("\n"));
+  assert.deepEqual(rows(`<table><tr><th>Class</th><th>Spec</th><th>Change</th></tr><tr><td>Mage<td>Fire<td>- 5%</table><p>Next</p>`),
+    ["Class  Spec  Change", "Mage Fire - 5%", "Next"], "cells sharing a line are not split (the old text)");
+  assert.deepEqual(rows(`<table><tr><th></th><th>Normal</th><th>Heroic</th></tr><tr><td>Boss</td><td>1</td><td></td></tr></table>`), ["Normal  Heroic", "Boss  1"]);
+  assert.deepEqual(rows(`<table><tr>Loose<td>x</td></tr><tr><td><h3>- Head</h3></td></tr></table>`), ["Loose x", "\\- Head"]);
+  assert.deepEqual(rows(`<p>a&#8291;b &#8290;c</p>`), ["ab c"], "the source's own marks are dropped");
+  // Without its marks the text is exactly the previous extractor's, line starts escaped as before (a cell's
+  // "# North" is "\# North", not a heading); and a body too long to store whole is clipped as that text.
+  assert.equal(withoutTableMarks(md), before);
+  const escaped = htmlToMarkdown(`<table><tr><td><p># North</p></td><td><p>- <b>North</b> is here</p></td></tr><tr><td>-x</td><td>## y</td></tr></table>`);
+  assert.equal(withoutTableMarks(escaped), "\\# North\n\\- **North** is here\n-x  ## y");
+  assert.deepEqual(escaped.split("\n").map(isHeaderLine), [false, false, false]);
+  assert.deepEqual(tableRows(escaped.split("\n")), ["**\\# North** — \\- **North** is here", "-x  ## y"]);
+  // A mark in a link's address is encoded: it can't fake a row. The model never sees marks.
+  const marks = new RegExp(`[${String.fromCharCode(0x2062)}-${String.fromCharCode(0x2064)}]`);
+  assert.deepEqual(rows(`<p><a href="https://example.com/x&#8292;y">Click</a></p>`), ["[Click](https://example.com/x%E2%81%A4y)"]);
+  assert.ok(!marks.test(renderItem({ source: "Blizzard News", title: "T", content: md, author: "A", forumVerified: false, postedAt: null, context: [md] } as any, 1)));
+  // Gemini's re-review: a cell's second line before an empty cell keeps a space; empty last cells are counted
+  // but never a line of their own; a table left open inside a <div> doesn't take in the text after it.
+  assert.deepEqual(rows(`<table><tr><td><em>First</em><br><em>Second</em></td><td></td><td>x</td></tr></table>`), ["*First*", "*Second* x"]);
+  const emptyLast = htmlToMarkdown(`<table><tr><td><p>A</p></td><td><p>B</p></td><td></td></tr><tr><td></td><td></td></tr></table><p>After</p>`);
+  assert.deepEqual(emptyLast.split("\n").map(l => stripMarkdown(l)), ["A", "B", "After"]);
+  assert.deepEqual(tableRows(emptyLast.split("\n")), ["A · B", "After"]);
+  assert.deepEqual(rows(`<div><table><tr><td>A</td><td></div><p>After</p>`), ["A", "After"]);
+  assert.deepEqual(rows(`<div><table><tr><th>A</th><th></div><p>After</p>`), ["A", "After"]);
+  assert.deepEqual(rows(`<ul><li><table><tr><td>A</td><td><li>After</li></ul>`), ["A", "- After"], "a sibling <li> ends the row");
+  // Without its marks, the text is the previous extractor's to the byte (its output, recorded): whitespace in
+  // and around cells, empty cells, stray or unclosed row and table tags, rules and lists in cells.
+  const OLD: [string, string][] = [
+    ["<table><tr><td>\n  North\n</td></tr></table>", "North"],
+    ["<table><tr><td><b> North</b></td></tr></table>", "**North**"],
+    ["<table><tr><td><h3>\n  Head</h3></td></tr></table>", "### Head"],
+    ["<table><tr><td>Boss</td><td>1</td><td></td></tr></table>", "Boss  1"],
+    ["<table><tr><td>A</td></tr></table><p>Between</p><table><td></td></table>", "A\nBetween"],
+    ["<h2>Heading</h2><table><td></td></table>", "## Heading"],
+    ["<table><tr><td><p>A</p><hr></td><td></td></tr></table>", "A"],
+    ["<td>A</td><td></td></tr><p>After</p>", "A\nAfter"],
+    ["<table><tr><th><p>A</p></th><th><p>B</p></th><th></th>", "A\nB"],
+    ["<table>\n <tr>\n  <td> a </td>\n  <td> b </td>\n </tr>\n</table>", "a\nb"],
+    ["<ul><li><table><tr><td>x</td><td></td></tr></table>after</li></ul>", "- x\nafter"],
+    ["<blockquote><table><tr><td> # x</td><td>- y </td></tr></table></blockquote><blockquote><p>q</p></blockquote>", "> \\# x  - y\n> q"],
+    ["<table><tr><td><p>A</p>B</td><td></td></tr></table>", "A\nB"],
+    ["<p>x</p><table><tr><td></td><td></td></tr></table><p>y</p>", "x\ny"],
+    ["<table><tr><td>A</td><td><b>B</b></td></tr></table>", "A **B**"],
+    ["<table><tr><td><b>A<td>B</b></tr></table>", "**A B**"],
+    ["<p>A</p><table><tr><td>────────────</td></tr></table>", "A"],
+  ];
+  for (const [html, old] of OLD) assert.equal(withoutTableMarks(htmlToMarkdown(html)), old, html);
+  assert.deepEqual(OLD.map(([html]) => tableRows(htmlToMarkdown(html).split("\n")).join(" | ")), [
+    "North", "**North**", "Head", "Boss  1", "A | Between", "## Heading", "A", "A | After", "A · B", "**a** — b", "x | after",
+    "> \\# x  - y | >  | > q", "A B", "x | y", "A **B**", "**A B**", "A"]);
+  // A correction that deletes a table line (it may hold a row's start) leaves the table as lines, never rows run together.
+  const two = htmlToMarkdown(`<table><tr><td><p>North America</p></td><td><p>Tuesday</p></td></tr><tr><td><p>Korea</p></td><td><p>Thursday</p></td></tr></table>`);
+  const koreaLine = two.split("\n")[2];
+  const fixed = applyCorrections(two, { title: "T", newTitle: null, removed: [{ line: koreaLine, section: "", day: "" }], added: [], alerts: [] },
+    { corrected: [], deleted: [0], newNotes: [], ignored: [], titleCorrected: false, alerts: new Map() } as any);
+  assert.deepEqual(fixed.split("\n"), ["North America", "Tuesday", "Thursday"]);
+  // A correction to an edit's context table line (unshown) unmarks the content, but what the alert shows is the same: no Edit message.
+  const twoLines = two.split("\n");
+  const editAlert = [UPDATE_MARKER, twoLines[0], twoLines[1], `[NEW] ${twoLines[2]}`, `[NEW] ${twoLines[3]}`].join("\n");
+  const ctxFix = applyCorrections(editAlert, { title: "T", newTitle: null, removed: [{ line: twoLines[1], section: "", day: "" }],
+    added: [{ line: twoLines[1].replace("Tuesday", "Wednesday"), section: "", day: "" }], alerts: [] },
+    { corrected: [{ from: 0, to: 0 }], deleted: [], newNotes: [], ignored: [], titleCorrected: false, alerts: new Map() } as any);
+  assert.ok(ctxFix.includes("Wednesday") && shownText(ctxFix) === shownText(editAlert), shownText(ctxFix));
+  assert.equal(htmlToMarkdown("<blockquote><p>a</p></blockquote><blockquote><p>────────────</p></blockquote>"), "> a", "no empty quote line next to a rule");
+  assert.equal(htmlToMarkdown("<blockquote><p>a</p></blockquote><blockquote><h2>────────────</h2></blockquote>"), "> a\n> \n> ## ────────────", "a heading of rule characters is no rule");
+  // An edit shows its table's cells as lines (only some cells are shown, so rows can't be rebuilt).
+  const edit = `${UPDATE_MARKER}\n${escaped.split("\n").map((l, i) => (i === 1 ? `[NEW] ${l}` : l)).join("\n")}`;
+  const editDesc = (buildAlertPayload({ source: "Blizzard News", title: "T", url: "https://e/x", content: edit, summary: "" }, {}) as any).embeds[0].description;
+  assert.ok(!marks.test(editDesc) && !editDesc.includes(" — "), editDesc);
+  // An empty quote line is no text: not a change in a diff, also once a trimEnd makes it ">".
+  assert.deepEqual([normLine("> "), normLine(">")], ["", ""]);
+  // Through the alert and digest: one empty quote line between the quotes (not doubled after a list, not trimmed to ">").
+  const quotes = md;
+  const qa = (buildAlertPayload({ source: "Blizzard News", title: "T", url: "https://e/x", content: quotes, summary: "" }, {}) as any).embeds[0].description;
+  const qd = (buildDigestMessage([{ id: "q", source: "Blizzard News", title: "T", url: "https://e/x", summary: "", content: quotes }]).payload as any).embeds[0].description;
+  for (const d of [qa, qd]) {
+    assert.ok(d.includes(":t>)\n> \n> **The Barrow Deeps**\n> - Level: 60\n> \n> **Hyjal Summit**\n\nAfter."), d);
+    assert.ok(!/\n>\n|\n> \n> \n/.test(d), d);
+  }
+  // A dropped line (the title's date) leaves no empty quote line first.
+  const lead = (buildAlertPayload({ source: "Blizzard News", title: "Hotfixes - November 25, 2026", url: "https://e/x", content: "> November 25, 2026\n> \n> Body.", summary: "" }, {}) as any).embeds[0].description;
+  assert.equal(lead, "> Body.");
+  // A dropped quote between two: one empty quote line, not none; a rule after an empty quote line takes its place.
+  const mid = (content: string) => (buildAlertPayload({ source: "Blizzard News", title: "Hotfixes - November 25, 2026", url: "https://e/x", content, summary: "" }, {}) as any).embeds[0].description;
+  assert.equal(mid("> Alpha.\n> \n> November 25, 2026\n> \n> Beta."), "> Alpha.\n> \n> Beta.");
+  assert.equal(mid(`> Alpha.\n> \n> ${RULE}\nBeta.`), `> Alpha.\n> ${RULE}\n\nBeta.`);
+  assert.equal(mid("> Alpha.\n> \n>"), "> Alpha.", "a trailing empty quote line a correction left (trimmed to \">\") isn't shown");
+  // A thread's excerpt runs lines together without a stray ">".
+  const thread = (buildDigestMessage([1, 2].map(i => ({ id: `t${i}`, source: "Blue Post (US)", title: "T", url: `https://us.forums.blizzard.com/en/wow/t/x/900/${i}`, summary: "", content: "> First.\n> \n> Second." }))).payload as any).embeds[0].description;
+  assert.ok(thread.includes("First. Second.") && !/Second\. ?>|First\. >/.test(thread), thread);
+}
+ok("htmlToMarkdown: table rows are lines; adjacent quotes stay apart");
 
 // Alert: red bar, alert + source emojis and linked title, TL;DR, then the post (cut, with a link to the rest); nothing else
 const longPost = Array.from({ length: 60 }, (_, i) => `Line ${i}: realms are restarting for maintenance in the next hour.`).join("\n");
