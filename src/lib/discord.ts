@@ -70,7 +70,10 @@ function sectionTitle(line: string): string | null {
  */
 function joinPost(lines: string[], aboveHeading: "\n" | "\n\n"): string {
   const kind = (l: string) => (/^> /.test(l) ? ">" : /^[ \t]*(?:-|\d+\.) /.test(l) ? "-" : /^#{1,3} /.test(l) || sectionTitle(l) ? "#" : "");
-  const sep = (prev: string, l: string) => (kind(prev) === "#" || (kind(l) && kind(l) !== "#" && kind(l) === kind(prev)) ? "\n" : kind(l) === "#" ? aboveHeading : "\n\n");
+  const item = (l: string) => /^> [ \t]*(?:-|\d+\.) /.test(l);
+  // In a quote, a line after a list item gets an empty quote line: Discord mobile runs it into the item.
+  const sep = (prev: string, l: string) => (kind(prev) === ">" && kind(l) === ">" && item(prev) && !item(l) ? "\n> \n"
+    : kind(prev) === "#" || (kind(l) && kind(l) !== "#" && kind(l) === kind(prev)) ? "\n" : kind(l) === "#" ? aboveHeading : "\n\n");
   return lines.map((l, i) => (i ? sep(lines[i - 1], l) : "") + l).join("");
 }
 

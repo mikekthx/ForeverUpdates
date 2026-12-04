@@ -245,15 +245,17 @@ export function htmlToText(html: string, opts: { dropQuotes?: boolean } = {}): s
 
 // Times as Blizzard writes them ("9:55 a.m. PST", "November 4 at 3 p.m. Pacific", "7–10 a.m. PDT",
 // "15:00 CET"), with an optional date before them. A label naming an offset means exactly that
-// offset (minutes from UTC); PT/Pacific and ET/Eastern follow daylight saving on the date.
-const OFFSETS: Record<string, number> = { PST: -480, PDT: -420, EST: -300, EDT: -240, CET: 60, CEST: 120, UTC: 0, GMT: 0 };
+// offset (minutes from UTC); PT/Pacific and ET/Eastern follow daylight saving on the date. CST is
+// Taiwan's (UTC+8) when its line or the one before names Taiwan, as Blizzard's reset tables do;
+// elsewhere it could be US Central, so it's left as written.
+const OFFSETS: Record<string, number> = { PST: -480, PDT: -420, EST: -300, EDT: -240, CET: 60, CEST: 120, KST: 540, UTC: 0, GMT: 0 };
 const ZONES: Record<string, string> = { P: "America/Los_Angeles", E: "America/New_York" };
 const MAX_TIMES = 50; // per text: bounds the CPU a post full of times can cost
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const CLOCK = String.raw`(?<![\w.:])(\d{1,2})(?::([0-5]\d))?(?:\s?([AaPp])\.?\s?[Mm]\b\.?)?`;
 const TIME_RE = new RegExp(
   String.raw`(?:\b((?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day,? )?(${MONTHS.join("|")})[a-z]*\.? (\d{1,2})(?:st|nd|rd|th)?(?:,? (\d{4}))?,?(?: at| from)? )?` +
-  String.raw`${CLOCK}(?:(\s?(?:[-–—]|to)\s?)${CLOCK})?\s?(PST|PDT|PT|Pacific(?: Time)?|EST|EDT|ET|Eastern(?: Time)?|CEST|CET|UTC|GMT)\b`, "g");
+  String.raw`${CLOCK}(?:(\s?(?:[-–—]|to)\s?)${CLOCK})?\s?(PST|PDT|PT|Pacific(?: Time)?|EST|EDT|ET|Eastern(?: Time)?|CEST|CET|KST|CST|UTC|GMT)\b`, "g");
 const zoneClocks = new Map<string, Intl.DateTimeFormat>();
 
 /** What `zone`'s clock reads at `ms`, written as a UTC time. */
@@ -264,24 +266,39 @@ function wallClock(ms: number, zone: string): number {
   return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute);
 }
 
+/** Whether the line around [at, end) or the line before it names Taiwan (each side looked at up to 200 characters). */
+function nearTaiwan(text: string, at: number, end: number): boolean {
+  const nl = text.lastIndexOf("\n", at - 1);
+  const from = nl > 0 ? text.lastIndexOf("\n", nl - 1) + 1 : 0;
+  const to = text.indexOf("\n", end);
+  return /\bTaiwan\b/i.test(text.slice(Math.max(from, at - 200), Math.min(to < 0 ? text.length : to, end + 200)));
+}
+
 /**
  * Each time with a zone, as a Discord timestamp (every reader sees their own time zone): the time
- * alone (`:t`), or the date and time when a date comes before it. Written as a placeholder of the
- * same length, which escaping and cutting leave alone; timeTags() turns it into the real tag.
+ * alone (`:t`), or the date and time when a date comes before it. Each tag is a placeholder of the
+ * tag's length, which escaping and cutting leave alone; timeTags() turns it into the real tag. After
+ * a weekday and no date ("Wednesdays at 5:00 am CET") the original stays and the tag follows in
+ * brackets, since the reader's weekday may differ. `taiwan` is only for the re-read part of a match.
  * shortcut: a time without a date is placed on `now`'s day, so "yesterday at 9:55 a.m." shows the
  * right time but the wrong date on hover; read "yesterday"/"tomorrow" if that ever matters. A PT/ET
  * time skipped by the spring-forward hour comes out an hour early.
  */
-export function localTimes(text: string, now: Date): string {
+export function localTimes(text: string, now: Date, taiwan?: boolean): string {
   let count = 0;
   return text.replace(TIME_RE, (all, weekday, month, day, year, h1, m1, ap1, sep, h2, m2, ap2, tz: string, offset: number) => {
-    if (++count > MAX_TIMES || /\S*$/.exec(text.slice(0, offset))![0].includes("://")) return all; // or inside a URL
-    // "Phase 1 - 3:00 p.m.": a bare number before a spaced dash isn't the start of a range.
-    if (!month && h2 && m1 === undefined && !ap1 && /\s/.test(sep) && sep.trim() !== "to") {
+    let word = offset; // the start of the word the match is in, to skip times inside a URL
+    while (word > 0 && !/\s/.test(text[word - 1])) word--;
+    if (++count > MAX_TIMES || text.slice(word, offset).includes("://")) return all;
+    const cst = taiwan ?? (tz === "CST" && nearTaiwan(text, offset, offset + all.length));
+    const onWeekday = !month && /\b(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)days?[*_]*,?(?:\s+(?:at|from))?[*_]*\s*$/i.test(text.slice(Math.max(0, offset - 32), offset));
+    // "Phase 1 - 3:00 p.m.": a bare number before a spaced dash isn't the start of a range (after a weekday it is).
+    if (!month && !onWeekday && h2 && m1 === undefined && !ap1 && /\s/.test(sep) && sep.trim() !== "to") {
       const cut = all.lastIndexOf(sep) + sep.length;
-      return all.slice(0, cut) + localTimes(all.slice(cut), now);
+      return all.slice(0, cut) + localTimes(all.slice(cut), now, cst);
     }
-    const fixed = OFFSETS[tz], zone = ZONES[tz[0]];
+    if (tz === "CST" && !cst) return all;
+    const fixed = tz === "CST" ? 480 : OFFSETS[tz], zone = ZONES[tz[0]];
     // Minutes into the day; a time needs minutes or a.m./p.m. ("7–10 a.m.": the first takes the second's).
     const minutes = (h: string, m: string | undefined, ap: string | undefined) => {
       const hour = Number(h);
@@ -308,13 +325,19 @@ export function localTimes(text: string, now: Date): string {
       return `\u0001t:${Math.floor(at / 1000)}:${style}\u0002`;
     };
     const first = tag(start, month ? (weekday ? "F" : "f") : "t");
-    return h2 ? `${first} – ${tag(end, "t")}` : first;
+    const tags = h2 ? `${first} – ${tag(end, "t")}` : first;
+    return onWeekday ? `${all} (${tags})` : tags;
   });
 }
 
-/** localTimes()'s placeholders as Discord timestamps; one a clip cut in half is dropped. */
+/**
+ * localTimes()'s placeholders as Discord timestamps; one a clip cut in half is dropped, and so is a
+ * bracket of them a cut left open ("5:00 am CET (<t:…> – …").
+ */
 export function timeTags(text: string): string {
-  return text.replace(/\u0001t:(\d+):([tfF])\u0002/g, "<t:$1:$2>").replace(/\u0001[\dt:fF]*|\u0002/g, "");
+  return text
+    .replace(/ \(\u0001[^()\n]*?(?=\s*…|\s*$)/g, "")
+    .replace(/\u0001t:(\d+):([tfF])\u0002/g, "<t:$1:$2>").replace(/\u0001[\dt:fF]*|\u0002/g, "");
 }
 
 export function clip(s: string, max: number): string {

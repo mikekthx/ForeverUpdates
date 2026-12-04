@@ -966,6 +966,25 @@ ok("renderItem: a reply's thread context, also neutralized");
   assert.equal(lt("11 to 1 p.m. CET"), `<t:${at(2026, 10, 23, 10)}:t> – <t:${at(2026, 10, 23, 12)}:t>`);
   assert.equal(lt("10 p.m. - 2 a.m. EST"), `<t:${at(2026, 10, 24, 3)}:t> – <t:${at(2026, 10, 24, 7)}:t>`, "past midnight");
   assert.equal(lt("15:00 CET (14:00 UTC)"), `<t:${at(2026, 10, 23, 14)}:t> (<t:${at(2026, 10, 23, 14)}:t>)`);
+  // Blizzard's reset table: Korea in KST (UTC+9), Taiwan in CST (UTC+8, not US Central).
+  // After a weekday the original stays and the local time follows in brackets: the reader's weekday may differ.
+  assert.equal(lt("Korea\nThursdays at 8:00 am KST\nTaiwan\nThursdays at 7:00 am CST"),
+    `Korea\nThursdays at 8:00 am KST (<t:${at(2026, 10, 23, 23)}:t>)\nTaiwan\nThursdays at 7:00 am CST (<t:${at(2026, 10, 23, 23)}:t>)`);
+  assert.equal(lt("Tuesday 7–10 a.m. PST"), `Tuesday 7–10 a.m. PST (<t:${at(2026, 10, 23, 15)}:t> – <t:${at(2026, 10, 23, 18)}:t>)`);
+  assert.equal(lt("Mondays, 9 a.m. PT"), `Mondays, 9 a.m. PT (<t:${at(2026, 10, 23, 17)}:t>)`);
+  assert.equal(lt("Today at 9 a.m. PT"), `Today at <t:${at(2026, 10, 23, 17)}:t>`, "no weekday: just the tag");
+  const cet5 = `<t:${at(2026, 10, 23, 4)}:t>`;
+  assert.equal(lt("Wednesdays, from 5:00 am CET"), `Wednesdays, from 5:00 am CET (${cet5})`);
+  assert.equal(lt("**Wednesdays** at  5:00 am CET"), `**Wednesdays** at  5:00 am CET (${cet5})`, "formatting and spaces after the weekday");
+  assert.equal(lt("Tuesday 7 - 10 a.m. PST"), `Tuesday 7 - 10 a.m. PST (<t:${at(2026, 10, 23, 15)}:t> – <t:${at(2026, 10, 23, 18)}:t>)`, "after a weekday a spaced dash is a range");
+  assert.equal(lt("Taiwan is live.\nMore news.\nMaintenance at 7:00 am CST"), "Taiwan is live.\nMore news.\nMaintenance at 7:00 am CST", "Taiwan two lines up is too far for CST");
+  // A cut through the bracket leaves no open "(".
+  assert.equal(timeTags(clip(localTimes("Wednesdays at 5:00 am CET", now), 32)), "Wednesdays at 5:00 am CET…");
+  const range = localTimes("Tuesday 7–10 a.m. PST", now);
+  assert.equal(timeTags(range.slice(0, range.indexOf("–", 22) + 1) + " …"), "Tuesday 7–10 a.m. PST …");
+  assert.equal(lt("https://e.com/" + "x".repeat(5000) + " at 3 p.m. PT"), "https://e.com/" + "x".repeat(5000) + ` at <t:${at(2026, 10, 23, 23)}:t>`);
+  assert.equal(lt("Taiwan: Phase 1 - 7:00 am CST"), `Taiwan: Phase 1 - <t:${at(2026, 10, 23, 23)}:t>`, "Taiwan's CST in the re-read part too");
+  assert.equal(lt("Maintenance at 7:00 am CST"), "Maintenance at 7:00 am CST", "CST without Taiwan is ambiguous: left as written");
   assert.equal(lt("3 p.m. PT ".repeat(60)).split("<t:").length - 1, 50, "at most 50 a text");
   assert.equal(timeTags(`A …${localTimes("3 p.m. PT", now).slice(0, 8)}…`), "A ……", "a placeholder cut in half is dropped");
   for (const same of ["Patch 2 PST", "at 25:00 UTC", "13 p.m. PT", "v1.2:30 PT", "3:00 Patch", "3:00 PTR", "<https://e.com/event-3:00PST>", "https://youtu.be/abcd-3:00PT", "May 40 at 3 p.m. PT"]) assert.equal(lt(same), same);
@@ -978,6 +997,13 @@ ok("renderItem: a reply's thread context, also neutralized");
   assert.match(timedDigest.embeds[0].description, new RegExp(`^> Live at <t:${at(2026, 10, 23, 23)}:t>\\.\\n\\*\\*Live at <t:${at(2026, 10, 23, 23)}:t>\\*\\*\\n`));
   // A thread without its TL;DR clips each post's summary to 200: here through a placeholder.
   const clipped = buildDigestMessage([1, 2].map(i => ({ id: `c${i}`, source: "Blue Post (US)", title: "T", url: `https://us.forums.blizzard.com/en/wow/t/x/900/${i}`, summary: "x".repeat(187) + " at 3 p.m. PT.", content: "Body." })), { now }).payload as any;
+  // A line after a list ends the list with a blank line (Discord mobile runs it into the last item), in a quote too.
+  const listed = "> - **Raid Size:** 10 players\n> **Hyjal Summit**\n> - **Level:** 60\n- a\nAfter.";
+  const listedAlert = (buildAlertPayload({ source: "Blizzard News", title: "T", url: "https://e/x", content: listed, summary: "" }, { now }) as any).embeds[0].description;
+  assert.equal(listedAlert, "> - **Raid Size:** 10 players\n> \n> **Hyjal Summit**\n> - **Level:** 60\n\n- a\n\nAfter.");
+  const listedDigest = (buildDigestMessage([{ id: "l", source: "Blizzard News", title: "T", url: "https://e/x", summary: "", content: listed }], { now }).payload as any).embeds[0].description;
+  assert.ok(listedDigest.includes("10 players\n> \n> **Hyjal Summit**"), listedDigest);
+  assert.equal(cutAtSentence("> - a\n> \n> **B** text text", 10).text, "> - a …", "a cut never ends on an empty quote line");
   for (const e of [...timedDigest.embeds, ...clipped.embeds]) assert.ok(!/[\u0001\u0002]/.test(e.description ?? ""), "no placeholder left over");
 }
 ok("localTimes: times with a zone become Discord timestamps, in alerts and the digest");

@@ -374,7 +374,7 @@ export function cutMarkdown(md: string, max: number, linesFirst = false): string
   // Headings (one or a stack of them) and rules left with nothing under them go too (line by line
   // from the end: linear).
   const lines = out.split("\n");
-  while (lines.length && (!lines.at(-1)!.trim() || /^(?:\[NEW\] )?(?:> )?#{1,3} /.test(lines.at(-1)!) || isRule(lines.at(-1)!))) lines.pop();
+  while (lines.length && (!lines.at(-1)!.replace(/^>/, "").trim() || /^(?:\[NEW\] )?(?:> )?#{1,3} /.test(lines.at(-1)!) || isRule(lines.at(-1)!))) lines.pop();
   out = lines.join("\n").trimEnd();
   return out ? out + mark : "…";
 }
