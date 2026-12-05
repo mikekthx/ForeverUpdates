@@ -1110,6 +1110,38 @@ try {
       ok("a note alone never edits an alert whose text didn't change");
     }
 
+    // (g2) The corrected line is past the alert's cut and its TL;DR stays: what it shows doesn't change, so
+    // the stored text is corrected (a later change could bring the line into view) with no edit and no Edit message.
+    const filler = Array.from({ length: 60 }, (_, i) => `- Note ${i}: a long line about class tuning that fills the alert well past its cut.`);
+    {
+      const alert = await seedAlert({ content: [DATE, ...filler, wrong].join("\n") });
+      await db.prepare("INSERT INTO broadcasts (id, kind, payload) VALUES (?, 'alert', '{}')").bind(alert.alertId).run();
+      const heldId = await seedHeld(alert);
+      world.correctionJudge = input => ({ ...defaultCorrectionJudge(input), alerts: [] }); // the TL;DR is still right
+      queueWork({ t: "correct", id: heldId }); await settle();
+      world.correctionJudge = null;
+      const a = await ev(alert.alertId);
+      assert.deepEqual([a.content, a.summary], [[DATE, ...filler, right].join("\n"), "Stamina gives 15 health."]);
+      const stored = (await db.prepare("SELECT payload FROM broadcasts WHERE id = ?").bind(alert.alertId).first()).payload;
+      assert.ok(stored.includes("Note 0") && stored.includes("Stamina gives 15 health.") && !stored.includes("- Stamina gives 15"),
+        "the stored broadcast is rebuilt from the corrected text (the TL;DR kept; the line itself is past the cut)");
+      assert.equal((await editsOf(alert.alertId)).length, 0);
+      assert.equal((await corr(heldId)).state, "done");
+      assert.equal(world.heldEdits.length, 0);
+      ok("a correction past the alert's cut is stored quietly: no edit, no Edit message");
+    }
+    // (g3) The same, but the TL;DR is corrected too: that shows, so the alert is edited.
+    {
+      const alert = await seedAlert({ content: [DATE, ...filler, wrong].join("\n") });
+      const heldId = await seedHeld(alert);
+      queueWork({ t: "correct", id: heldId }); await settle();
+      assert.equal((await ev(alert.alertId)).summary, "Corrected summary");
+      assert.equal((await editsOf(alert.alertId)).length, 1);
+      assert.equal(world.heldEdits.length, 1);
+      world.heldEdits.splice(0);
+      ok("a correction past the cut that also fixes the TL;DR edits the alert");
+    }
+
     // (h) Another job changes one of two alerts while Gemini is judging: nothing is written (all or
     //     nothing); the retry re-reads both and corrects both, the changed one from its fresh text. Each gets one note.
     {

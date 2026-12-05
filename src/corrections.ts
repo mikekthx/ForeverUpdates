@@ -144,14 +144,20 @@ export async function processCorrect(env: Env, eventId: string, _attempts: numbe
     return changed(out.at(-1)) ? { retryAfterSec: judged.retryAfterSec } : {};
   }
 
-  // 5. Correct each alert whose visible text or title changes (a note alone never edits one).
+  // 5. Correct each alert whose text or title changes (a note alone never edits one). Only a change
+  // to what it shows (a line above its cut, its TL;DR, its title) is an edit: PATCH and Edit message.
+  // A line past the cut is corrected in the stored text quietly (the post, a click away, is fixed).
   const { verdict } = judged;
   const fixes = alerts.flatMap((a, ref) => {
     const content = applyCorrections(a.content, input, verdict, a.title);
     const title = verdict.titleCorrected ? retitle(a.title, row.old_title!, row.new_title!) : a.title;
-    if (shownText(content) === shownText(a.content) && title === a.title) return [];
-    const said = verdict.alerts.get(ref);
-    return [{ a, content, title, summary: said ? said.summary : (a.summary ?? ""), note: said?.note ?? "" }];
+    if (content === a.content && title === a.title) return [];
+    const said = verdict.alerts.get(ref), summary = said ? said.summary : (a.summary ?? "");
+    const now = new Date(Date.parse(a.created_at.replace(" ", "T") + "Z")); // as it was sent
+    const payload = buildAlertPayload({ source: a.source, title, url: a.url, content, summary }, { now });
+    const before = buildAlertPayload({ source: a.source, title: a.title, url: a.url, content: a.content, summary: a.summary ?? "" }, { now });
+    const visible = JSON.stringify(payload.embeds) !== JSON.stringify(before.embeds);
+    return [{ a, content, title, summary, note: said?.note ?? "", payload, visible }];
   });
   // One batch, all or nothing, so a lost run can't leave an alert corrected without its edit. Its
   // first statement checks once, before anything is written, that this run still holds its lease and
@@ -169,21 +175,21 @@ export async function processCorrect(env: Env, eventId: string, _attempts: numbe
     db.prepare(`UPDATE corrections SET claimed_at = ? WHERE event_id = ? AND state = 'pending' AND claimed_at = ? AND ${asRead.sql}`)
       .bind(ok, eventId, lease, ...asRead.binds)
   ];
-  // Each alert's note goes into its open edit, or a new one due in EDIT_BATCH_MIN; its stored
-  // broadcast gets the corrected payload (no new deliveries).
+  // A visible change's note goes into the alert's open edit, or a new one due in EDIT_BATCH_MIN; every
+  // corrected alert's stored broadcast gets the corrected payload (no new deliveries).
   const inserts: { at: number; id: string }[] = [];
   for (const f of fixes) {
-    const sentAt = new Date(Date.parse(f.a.created_at.replace(" ", "T") + "Z"));
-    const payload = buildAlertPayload({ source: f.a.source, title: f.title, url: f.a.url, content: f.content, summary: f.summary }, { now: sentAt });
     const editId = `${f.a.id}|${eventId}`;
-    stmts.push(db.prepare(`UPDATE alert_edits SET notes = json_insert(notes, '$[#]', ?) WHERE alert_id = ? AND state = 'pending' AND ${verified.sql}`)
-      .bind(f.note, f.a.id, ...verified.binds));
-    inserts.push({ at: stmts.length, id: editId });
-    stmts.push(db.prepare(
-      `INSERT INTO alert_edits (id, alert_id, notes, due_at) SELECT ?, ?, json_array(?), datetime('now', ?)
-       WHERE NOT EXISTS (SELECT 1 FROM alert_edits WHERE alert_id = ? AND state = 'pending') AND ${verified.sql}`
-    ).bind(editId, f.a.id, f.note, `+${EDIT_BATCH_MIN} minutes`, f.a.id, ...verified.binds));
-    stmts.push(db.prepare(`UPDATE broadcasts SET payload = ? WHERE id = ? AND ${verified.sql}`).bind(JSON.stringify(payload), f.a.id, ...verified.binds));
+    if (f.visible) {
+      stmts.push(db.prepare(`UPDATE alert_edits SET notes = json_insert(notes, '$[#]', ?) WHERE alert_id = ? AND state = 'pending' AND ${verified.sql}`)
+        .bind(f.note, f.a.id, ...verified.binds));
+      inserts.push({ at: stmts.length, id: editId });
+      stmts.push(db.prepare(
+        `INSERT INTO alert_edits (id, alert_id, notes, due_at) SELECT ?, ?, json_array(?), datetime('now', ?)
+         WHERE NOT EXISTS (SELECT 1 FROM alert_edits WHERE alert_id = ? AND state = 'pending') AND ${verified.sql}`
+      ).bind(editId, f.a.id, f.note, `+${EDIT_BATCH_MIN} minutes`, f.a.id, ...verified.binds));
+    }
+    stmts.push(db.prepare(`UPDATE broadcasts SET payload = ? WHERE id = ? AND ${verified.sql}`).bind(JSON.stringify(f.payload), f.a.id, ...verified.binds));
     stmts.push(db.prepare(`UPDATE events SET content = ?, title = ?, summary = ? WHERE id = ? AND ${verified.sql}`)
       .bind(f.content, f.title, f.summary, f.a.id, ...verified.binds));
   }
