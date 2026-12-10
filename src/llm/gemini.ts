@@ -3,6 +3,7 @@
 import { fetchWithTimeout } from "../http";
 import { Classification, sanitizeClassification } from "../lib/classify";
 import { CorrectionInput, CorrectionVerdict, sanitizeVerdict } from "../lib/corrections";
+import { TLDR_MAX_CHARS } from "../config";
 import { clip } from "../lib/text";
 import { LlmError } from "./errors";
 import { CORRECTION_PROMPT, GEMINI_BATCH_SCHEMA, GEMINI_CORRECTION_SCHEMA, GEMINI_THREAD_SCHEMA, PromptItem, SYSTEM_PROMPT, THREAD_PROMPT, renderCorrection, renderItem, renderThread } from "./prompt";
@@ -38,7 +39,7 @@ export async function summarizeThreadsWithGemini(
   const out = new Map<number, string>();
   for (const r of JSON.parse(text)?.results ?? []) {
     const idx = refIndex(r?.ref);
-    const summary = typeof r?.summary === "string" ? clip(r.summary.trim(), 300) : "";
+    const summary = typeof r?.summary === "string" ? clip(r.summary.trim(), TLDR_MAX_CHARS) : "";
     if (Number.isInteger(idx) && idx >= 0 && idx < threads.length && summary) out.set(idx, summary);
   }
   return out;

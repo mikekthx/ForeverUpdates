@@ -81,6 +81,8 @@ export function parseTracker(data: any, region: Region, label: SourceLabel, base
   const posts: any[] = Array.isArray(data) ? data : data?.posts ?? [];
   return posts
     .filter(p => allowed.has(Number(p.category_id ?? p.topic?.category_id)))
+    // Only regular posts: moderator notices ("2 posts were merged into an existing topic") are type 2 or 3.
+    .filter(p => p.post_type == null || Number(p.post_type) === 1)
     .map(p =>
       postHit(region, label, base, p,
         String(p.title ?? p.topic_title ?? p.topic?.title ?? "Blizzard Blue Post"),
@@ -146,6 +148,10 @@ export function isNewsCopyExcerpt(title: string, excerpt: string): boolean {
   if (/^https?:\/\/\S*\/cms\/blog_header\/\S*\s/i.test(excerpt)) return true;
   return title.trim().length > 0 && excerpt.startsWith(`[${title.trim()}]`);
 }
+
+/** Discourse's own wording for a moderator move notice, for an excerpt when the post (with its type) can't be fetched. */
+export const isMoveNoticeExcerpt = (excerpt: string): boolean =>
+  /^(?:\d+ posts were|a post was) (?:merged into an existing|split to a new|moved to a new) topic: /i.test(excerpt.trim());
 
 const DATE_SRC = "\\b(?:January|February|March|April|May|June|July|August|September|October|November|December) \\d{1,2}, \\d{4}\\b";
 const TITLE_DATE_RE = new RegExp(DATE_SRC, "g");

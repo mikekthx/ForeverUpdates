@@ -4,7 +4,7 @@ import { clipMarkdown, cutMarkdown, escapeMarkdown, htmlToMarkdown, plainLine, R
 import { balanced as lineBalanced } from "./balanced.mts";
 import { parseNewsListing, extractArticleTitle, titleFromSlug, extractArticleFullText, articleProbe } from "../src/lib/news.ts";
 import { focusEdit, lineChanges, isHeaderLine, markAddedLines, normLine, updateFocus, UPDATE_MARKER } from "../src/lib/diff.ts";
-import { pickForeverCategories, flattenCategoryList, parseTracker, parseSearch, newsPointerArticleId, postText, isNewsCopyExcerpt, titleWithLeadDate, titleDateMs } from "../src/lib/forum.ts";
+import { pickForeverCategories, flattenCategoryList, parseTracker, parseSearch, newsPointerArticleId, postText, isNewsCopyExcerpt, isMoveNoticeExcerpt, titleWithLeadDate, titleDateMs } from "../src/lib/forum.ts";
 import { heuristicClassify, sanitizeClassification } from "../src/lib/classify.ts";
 import { parseRoleInput, readOAuthWebhook, roleNoticePayload, welcomePayload, withRole, webhookUrl } from "../src/lib/discord.ts";
 import { htmlEscape, landingPage, managePage, messagePage } from "../src/lib/pages.ts";
@@ -680,7 +680,7 @@ ok("htmlToMarkdown keeps Discord-supported formatting; stripMarkdown / plainLine
 ok("htmlToMarkdown: table rows are lines; adjacent quotes stay apart");
 
 // Alert: red bar, alert + source emojis and linked title, TL;DR, then the post (cut, with a link to the rest); nothing else
-const longPost = Array.from({ length: 60 }, (_, i) => `Line ${i}: realms are restarting for maintenance in the next hour.`).join("\n");
+const longPost = Array.from({ length: 100 }, (_, i) => `Line ${i}: realms are restarting for maintenance in the next hour.`).join("\n");
 const alert = buildAlertPayload({ source: "Blue Post (US)", title: "x".repeat(400), url: "https://us.forums.blizzard.com/en/wow/t/x/1/1", content: longPost, summary: "@everyone Realms restart within the hour." }, {}) as any;
 const ae = alert.embeds[0];
 assert.deepEqual(alert.allowed_mentions, { parse: [] });
@@ -696,7 +696,7 @@ assert.equal(ae.footer, undefined, "no footer");
 // TL;DR in a quote box; the post keeps its paragraph breaks.
 assert.ok(ae.description.startsWith("> **TL;DR:** @everyone Realms restart within the hour.\n\nLine 0: realms are restarting for maintenance in the next hour.\n\nLine 1: "));
 assert.ok(ae.description.endsWith("[Read the full post](https://us.forums.blizzard.com/en/wow/t/x/1/1)"));
-assert.ok(ae.description.length <= 2000, `alert description ${ae.description.length} chars`);
+assert.ok(ae.description.length > 3800 && ae.description.length <= 4096, `alert fills the embed: description ${ae.description.length} chars`);
 const shortAlert = buildAlertPayload({ source: "Blue Post (US)", title: "Queues", url: "https://e/x", content: "Login queues are long. Adding capacity.", summary: "" }, { roleId: " 123456789012345678 " }) as any;
 assert.equal(shortAlert.embeds[0].description, "Login queues are long. Adding capacity.", "no TL;DR line when Gemini gave none; short post in full, no link");
 assert.equal((buildAlertPayload({ source: "Blue Post (US)", title: "t", url: "https://e/x", content: "First paragraph.\nSecond paragraph.", summary: "" }, {}) as any).embeds[0].description,
@@ -710,7 +710,7 @@ const badRole = buildAlertPayload({ source: "Blue Post (US)", title: "Queues", u
 assert.deepEqual([badRole.content, badRole.allowed_mentions], [undefined, { parse: [] }], "a malformed role ID is ignored, not sent");
 const editAlert = buildAlertPayload({ source: "Blue Post (US)", title: "Known Issues (updated)", url: "https://e/k", content: `${UPDATE_MARKER}\nWe are tracking these issues.\n[NEW] Some realms are offline.\nQuest givers missing.`, summary: "" }, {}) as any;
 assert.equal(editAlert.embeds[0].description, "Some realms are offline.", "an edit shows only the added lines");
-const parenAlert = buildAlertPayload({ source: "Blue Post (US)", title: "x", url: "https://e/a_(b)/c", content: "Word ".repeat(600), summary: "" }, {}) as any;
+const parenAlert = buildAlertPayload({ source: "Blue Post (US)", title: "x", url: "https://e/a_(b)/c", content: "Word ".repeat(1200), summary: "" }, {}) as any;
 assert.ok(parenAlert.embeds[0].description.endsWith("[Read the full post](https://e/a%5F%28b%29/c)"), "parentheses in a link are encoded");
 const emptyAlert = buildAlertPayload({ source: "Blue Post (US)", title: "**Hotfix** notes", url: "https://e/x", content: "", summary: "" }, {}) as any;
 assert.equal(emptyAlert.embeds[0].description, "\\*\\*Hotfix\\*\\* notes", "the title stand-in is escaped too");
@@ -720,7 +720,12 @@ assert.equal((buildAlertPayload({ source: "Blue Post (US)", title: "t", url: "ht
   "> **TL;DR:** New episode.\n\n▶ [Watch on YouTube](https://youtu.be/bzaMA5fZ1tE)\n\nListen to this week's episode.");
 assert.equal((buildAlertPayload({ source: "Blue Post (US)", title: "t", url: "https://e/x", content: "https://youtu.be/bzaMA5fZ1tE", summary: "" }, {}) as any).embeds[0].description,
   "▶ [Watch on YouTube](https://youtu.be/bzaMA5fZ1tE)", "a video with no text");
-assert.ok((buildAlertPayload({ source: "Blue Post (US)", title: "t", url: "https://e/x", content: "https://youtu.be/bzaMA5fZ1tE\n" + "Word ".repeat(600), summary: "" }, {}) as any).embeds[0].description.startsWith("▶ [Watch on YouTube]"), "kept when the post is cut");
+assert.ok((buildAlertPayload({ source: "Blue Post (US)", title: "t", url: "https://e/x", content: "https://youtu.be/bzaMA5fZ1tE\n" + "Word ".repeat(1200), summary: "" }, {}) as any).embeds[0].description.match(/^▶ \[Watch on YouTube\][\s\S]*\[Read the full post\]/), "kept when the post is cut");
+const wholePost = "Word ".repeat(816).trim(); // 4079 chars: fits only if no room is kept for the link
+assert.equal((buildAlertPayload({ source: "Blue Post (US)", title: "t", url: "https://e/x", content: wholePost, summary: "" }, {}) as any).embeds[0].description, wholePost, "a post that fits is shown whole, with no link");
+const exact = "x".repeat(4096);
+assert.equal((buildAlertPayload({ source: "Blue Post (US)", title: "t", url: "https://e/x", content: exact, summary: "" }, {}) as any).embeds[0].description, exact, "exactly 4096: whole");
+assert.ok((buildAlertPayload({ source: "Blue Post (US)", title: "t", url: "https://e/x", content: exact + "y", summary: "" }, {}) as any).embeds[0].description.endsWith("[Read the full post](https://e/x)"), "4097: cut, with the link");
 assert.equal((buildAlertPayload({ source: "Blue Post (US)", title: "t", url: "https://e/x", content: "See https://youtu.be/bzaMA5fZ1tE\nhttps://youtu.be/bzaMA5fZ1tE", summary: "" }, {}) as any).embeds[0].description,
   "See https://youtu.be/bzaMA5fZ1tE\n\nhttps://youtu.be/bzaMA5fZ1tE", "only a link on the first line is the post's video");
 // An edit shows only the added lines, but still the post's video, whether or not it's new.
@@ -1038,7 +1043,8 @@ ok("articleProbe ignores related cards, chrome, scripts and comments; detects bo
 // Tracker/search parsing
 const tracker = [
   { id: 11, category_id: 348, topic_id: 5, topic_slug: "known-issues", title: "Known Issues", post_number: 1, username: "Kaivax", excerpt: "We&rsquo;re tracking&hellip;", created_at: "2026-11-04T23:00:00Z" },
-  { id: 12, category_id: 2, topic_id: 6, topic_slug: "retail", title: "Retail", post_number: 3, username: "Kaivax", excerpt: "x" }
+  { id: 12, category_id: 2, topic_id: 6, topic_slug: "retail", title: "Retail", post_number: 3, username: "Kaivax", excerpt: "x" },
+  { id: 13, category_id: 348, post_type: 2, topic_id: 9, topic_slug: "missing", title: "Missing", post_number: 2, username: "Kaivax", excerpt: "28 posts were merged into an existing topic: Character Gone" }
 ];
 const th = parseTracker(tracker, "us", "Blue Post (US)", "https://us.forums.blizzard.com", new Set([347, 348]));
 assert.equal(th.length, 1);
@@ -1047,7 +1053,7 @@ assert.deepEqual({ key: th[0].key, url: th[0].url, excerpt: th[0].excerpt, postN
 const search = { posts: [{ id: 21, topic_id: 7, post_number: 2, username: "Linxy", blurb: "Hi", created_at: "x" }, { id: 22, topic_id: 8, post_number: 1, username: "Linxy", blurb: "Beta" }],
   topics: [{ id: 7, title: "Realm queues", slug: "realm-queues", category_id: 360 }, { id: 8, title: "Beta feedback", slug: "beta", category_id: 362 }] };
 assert.deepEqual(parseSearch(search, "eu", "Blue Post (EU)", "https://eu.forums.blizzard.com", new Set([359, 360])).map(h => h.key), ["post:eu:21"]);
-ok("parseTracker / parseSearch filter by category and build URLs");
+ok("parseTracker / parseSearch filter by category (and moderator notices) and build URLs");
 
 // Initial watch tiers
 const hit = (o: any) => ({ key: "k", kind: "post", source: "Blue Post (US)", region: "us", url: "u", title: "", author: "", excerpt: "", postedAt: null, forumVerified: true, postNumber: 1, titleFromSlug: false, ...o });
@@ -1117,7 +1123,7 @@ ok("renderItem: a reply's thread context, also neutralized");
   for (const same of ["Patch 2 PST", "at 25:00 UTC", "13 p.m. PT", "v1.2:30 PT", "3:00 Patch", "3:00 PTR", "<https://e.com/event-3:00PST>", "https://youtu.be/abcd-3:00PT", "May 40 at 3 p.m. PT"]) assert.equal(lt(same), same);
   assert.equal(localTimes("9:55 a.m. PST", now).length, lt("9:55 a.m. PST").length, "the placeholder is as long as the tag");
   // Through the alert and digest: tags survive escaping and cuts; titles (no timestamps there) are left alone.
-  const timed = buildAlertPayload({ source: "Blue Post (US)", title: "At 9:55 a.m. PST", url: "https://e/x", content: "Changed at 9:55 a.m. PST.\n" + "Word ".repeat(400), summary: "Fixed at 9:55 a.m. PST." }, { now }) as any;
+  const timed = buildAlertPayload({ source: "Blue Post (US)", title: "At 9:55 a.m. PST", url: "https://e/x", content: "Changed at 9:55 a.m. PST.\n" + "Word ".repeat(1200), summary: "Fixed at 9:55 a.m. PST." }, { now }) as any;
   assert.equal(timed.embeds[0].title, "At 9:55 a.m. PST");
   assert.ok(timed.embeds[0].description.startsWith(`> **TL;DR:** Fixed at <t:${at(2026, 10, 23, 17, 55)}:t>.\n\nChanged at <t:${at(2026, 10, 23, 17, 55)}:t>.`));
   const timedDigest = buildDigestMessage([{ id: "x", source: "Blizzard News", title: "T", url: "https://e/x", summary: "Live at 3 p.m. PT.", content: `## Live at 3 p.m. PT\n${"Text here. ".repeat(600)}` }], { now }).payload as any;
@@ -1185,6 +1191,9 @@ ok("titleWithLeadDate: a title takes the date its text leads with");
 // (every copy in the 2026-10-28 captures, and no other post).
 assert.ok(isNewsCopyExcerpt("Watch the WoW: Forever Short Story, “Unbowed”", "[Watch the WoW: Forever Short Story, “Unbowed”] Can a Forsaken still serve the Light?…"));
 assert.ok(!isNewsCopyExcerpt("Name Reservation Issue for Oceanic Players", "Attention Oceanic players connecting to Australian-based servers!"));
+assert.deepEqual(["28 posts were merged into an existing topic: /en/wow/t/character-gone/2443444 Character Gone", "A post was split to a new topic: Queues",
+  "Two posts were merged into an existing topic", "We merged 3 posts into an existing topic: Character Gone",
+  "A post was moved to a new topic. Realms are offline; please stop logging in."].map(isMoveNoticeExcerpt), [true, true, false, false, false]);
 assert.ok(!isNewsCopyExcerpt("Realm Status", "[Realm Status update] All realms are up."), "a bracketed phrase that isn't the title");
 assert.ok(isNewsCopyExcerpt("Watch the WoW: Forever Short Story, “Unbowed”", "https://bnetcmsus-a.akamaihd.net/cms/blog_header/a6/A6472MJY97H41792605774727.png Watch the WoW: Forever Short Story…"),
   "search-result excerpt");

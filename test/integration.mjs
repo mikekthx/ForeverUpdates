@@ -2630,6 +2630,27 @@ try {
     ok("a critical thread opener with an unusual title is watched for edits");
   }
 
+  // A moderator notice that no listing marked as one (search results carry no post type) is seen, never triaged.
+  {
+    // A thread opener with an operational title starts watched: the notice stops that too. An empty one (a small action) isn't retried.
+    const merged = forumPost({ region: "us", categoryId: 348, title: "Realm maintenance", text: "28 posts were merged into an existing topic: Character Gone", topicId: 9300 });
+    const closed = forumPost({ region: "us", categoryId: 348, title: "Realm downtime", text: "x", topicId: 9301, postNumber: 2 });
+    world.posts[`us:${merged.id}`].post_type = 2;
+    Object.assign(world.posts[`us:${closed.id}`], { post_type: 3, cooked: "" });
+    // The post can't be fetched at all: its teaser, in Discourse's own wording, is enough to skip it.
+    const down = forumPost({ region: "us", categoryId: 348, title: "Server outage", text: "2 posts were merged into an existing topic: Character Gone", topicId: 9302, postNumber: 2 });
+    down.excerpt = "2 posts were merged into an existing topic: Character Gone";
+    world.postFail[`us:${down.id}`] = 99;
+    world.usTracker = [...world.usTracker, merged, closed, down];
+    await poll(); await settle();
+    for (const p of [merged, closed, down]) {
+      const d = await doc(`post:us:${p.id}`);
+      assert.deepEqual([d.status, d.watch_tier, (await events(`doc_key = 'post:us:${p.id}'`)).length], ["ok", 0, 0], p.title);
+    }
+    world.postFail[`us:${down.id}`] = 0;
+    ok("a moderator notice (from the post's own JSON, or its teaser when the post won't load) makes no event");
+  }
+
   console.log(`\n${passed} integration scenarios passed`);
 } finally {
   await mf.dispose();

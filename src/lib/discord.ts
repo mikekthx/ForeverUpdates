@@ -2,6 +2,7 @@
 
 import { UPDATE_MARKER, updateFocus } from "./diff";
 import { cutMarkdown, escapeMarkdown, inlineMarkdown, isRule, linkUrl, stripMarkdown, tableRows, withoutTableMarks } from "./markdown";
+import { TLDR_MAX_CHARS } from "../config";
 import { clip, localTimes, splitVideoLine, timeTags } from "./text";
 
 export interface DigestRow {
@@ -40,7 +41,6 @@ export const DISCORD_EMBED_TOTAL_LIMIT = 6000;
 const EMBED_DESCRIPTION_LIMIT = 4096;
 const DIGEST_BUDGET = 5800;      // headroom under the 6000 limit
 const EMBEDS_PER_MESSAGE = 10;   // Discord's limit
-const ALERT_POST_CHARS = 1500;   // post text in an alert, before "Read the full post"
 const MIN_EXCERPT_CHARS = 60;    // a shorter cut of a longer post says too little to show
 
 // Side-bar colors: red alerts; in the digest, Blizzard blue for Blue Posts and gold for news.
@@ -208,11 +208,14 @@ export function buildAlertPayload(
   const watch = video ? `▶ [Watch on YouTube](${video})` : "";
   // In an alert a section title is a heading.
   const lines = postLines(text, item.title).map(l => { const t = sectionTitle(l); return t ? `### ${t}` : l; });
-  const post = cutAtSentence(joinPost(lines, "\n"), ALERT_POST_CHARS);
+  // The title already links to the post; an absurdly long URL just isn't repeated.
+  const moreLink = item.url.length <= 400 ? `\n[Read the full post](${linkUrl(item.url)})` : "";
+  // The post gets all the room the embed has left (a blank line after each part above it), less the link if it must be cut.
+  const full = joinPost(lines, "\n"), room = EMBED_DESCRIPTION_LIMIT - [tldr, watch].reduce((n, p) => n + (p ? p.length + 2 : 0), 0);
+  const post = cutAtSentence(full, full.length <= room ? room : room - moreLink.length);
   // A blank line between the TL;DR, the video and the post, except above a heading (Discord spaces it).
   const body = [tldr, watch, post.text].filter(Boolean).map((p, i) => (i ? (/^#{1,3} /.test(p) ? "\n" : "\n\n") : "") + p).join("");
-  // The title already links to the post; an absurdly long URL just isn't repeated.
-  const more = post.cut && item.url.length <= 400 ? `\n[Read the full post](${linkUrl(item.url)})` : "";
+  const more = post.cut ? moreLink : "";
   const description = timeTags(clip(`${body}${more}`.trim(), EMBED_DESCRIPTION_LIMIT));
   // Only the configured role can be mentioned (see withRole).
   return withRole({
@@ -268,7 +271,7 @@ export function buildDigestMessage(rows: DigestRow[], opts: { extra?: number; th
       const { video, text } = splitVideo(r.content);
       return {
         news, n: 1, video, url, title: r.title, suffix: "", also: [] as string[],
-        tldr: r.summary?.trim() ? `> ${escapeMarkdown(clip(oneLine(r.summary), 300))}` : "", // a one-line quote box
+        tldr: r.summary?.trim() ? `> ${escapeMarkdown(clip(oneLine(r.summary), TLDR_MAX_CHARS))}` : "", // a one-line quote box
         body: joinPost(postLines(text, r.title), "\n\n") // its own paragraphs, headings and lists, for its excerpt
       };
     }
@@ -288,7 +291,7 @@ export function buildDigestMessage(rows: DigestRow[], opts: { extra?: number; th
     return {
       news, n: posts.length, video: undefined as string | undefined, url, also: [] as string[],
       title: r.title.replace(/ \((?:edited|updated)\)$/, ""), suffix: ` · ${posts.length} ${news ? "versions" : "posts"}`,
-      tldr: summary ? `> ${escapeMarkdown(clip(oneLine(summary), 300))}\n${posts.map(link).join(" · ")}` : posts.map(line).join("\n"),
+      tldr: summary ? `> ${escapeMarkdown(clip(oneLine(summary), TLDR_MAX_CHARS))}\n${posts.map(link).join(" · ")}` : posts.map(line).join("\n"),
       body: ""
     };
   });

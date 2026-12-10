@@ -1,6 +1,7 @@
 /** Classification types, validation, and the keyword fallback. */
 
 import { updateFocus } from "./diff";
+import { TLDR_MAX_CHARS } from "../config";
 import { clip } from "./text";
 
 export const CATEGORIES = [
@@ -67,7 +68,7 @@ export function sanitizeClassification(raw: any): Classification | null {
     is_forever_relevant: raw.is_forever_relevant,
     is_critical: raw.is_forever_relevant && raw.is_critical,
     category,
-    summary: clip(String(raw.summary ?? "").trim(), 300),
+    summary: clip(String(raw.summary ?? "").trim(), TLDR_MAX_CHARS),
     urgency_rationale: clip(String(raw.urgency_rationale ?? "").trim(), 300)
   };
 }

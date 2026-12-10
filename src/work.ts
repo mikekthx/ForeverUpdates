@@ -25,7 +25,7 @@ import { errMessage, getHtml, getJson } from "./http";
 import { UPDATE_MARKER, focusEdit, lineChanges, markAddedLines } from "./lib/diff";
 import { buildAlertPayload } from "./lib/discord";
 import { fingerprintEdit, fingerprintNew } from "./lib/fingerprint";
-import { titleWithLeadDate, isNewsCopyExcerpt, newsPointerArticleId, postText } from "./lib/forum";
+import { titleWithLeadDate, isMoveNoticeExcerpt, isNewsCopyExcerpt, newsPointerArticleId, postText } from "./lib/forum";
 import { articleProbe, extractArticleFullText, extractArticleTitle } from "./lib/news";
 import { shortHash, splitVideoLine, VIDEO_LINE_RE } from "./lib/text";
 import { clipMarkdown, escapeMarkdown, stripMarkdown, unmarkTables, withoutTableMarks } from "./lib/markdown";
@@ -68,6 +68,7 @@ async function processDigest(env: Env, at: string): Promise<Outcome> {
 interface Page {
   text: string; probe: string | null; title?: string; author?: string; fromExcerpt?: boolean;
   newsArticleId?: string;   // the post is only a forum copy of this news article ("" if the id is unknown)
+  notice?: boolean;         // a moderator notice ("2 posts were merged into…"), not a real post: never triaged
 }
 
 async function fetchPage(doc: DocRow): Promise<Page> {
@@ -77,10 +78,13 @@ async function fetchPage(doc: DocRow): Promise<Page> {
     const post = await getJson(`${REGIONS[p.region].base}/en/wow/posts/${p.id}.json`);
     const cooked = String(post?.cooked ?? "");
     const text = postText(cooked);
-    if (!text) throw new Error("empty post body");
+    // A moderator notice can be empty (a small action): it's still seen, never retried or triaged from its teaser.
+    const notice = post?.post_type != null && Number(post.post_type) !== 1;
+    if (!text && !notice) throw new Error("empty post body");
     return {
       text, probe: await postProbe(post), author: post?.username ? String(post.username) : undefined,
-      newsArticleId: newsPointerArticleId(cooked) ?? undefined
+      newsArticleId: newsPointerArticleId(cooked) ?? undefined,
+      notice
     };
   }
   const html = await getHtml(doc.url);
@@ -128,7 +132,8 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
     // A new item whose page won't load: classify its teaser rather than drop it.
     page = {
       text: escapeMarkdown(doc.excerpt || doc.title), probe: null, fromExcerpt: true,
-      newsArticleId: doc.kind === "post" && isNewsCopyExcerpt(doc.title, doc.excerpt) ? "" : undefined
+      newsArticleId: doc.kind === "post" && isNewsCopyExcerpt(doc.title, doc.excerpt) ? "" : undefined,
+      notice: doc.kind === "post" && isMoveNoticeExcerpt(doc.excerpt)
     };
   }
   const text = page.text.length > BODY_MAX ? clipMarkdown(withoutTableMarks(page.text), BODY_MAX) : page.text;
@@ -149,10 +154,11 @@ export async function processFetch(env: Env, key: string, baseline: boolean, att
   ).bind(
     // A teaser must never become the edit baseline (the first real fetch would look like a rewrite).
     page.fromExcerpt ? null : text,
-    page.probe, title, author, page.title ? 0 : doc.title_from_slug, pointsTo ? 1 : 0, key
+    page.probe, title, author, page.title ? 0 : doc.title_from_slug, pointsTo || page.notice ? 1 : 0, key
   );
 
-  if (isBaseline) {
+  // A moderator notice is recorded like a baseline: seen, never an event (search results don't say a post's type).
+  if (isBaseline || page.notice) {
     await saveDoc.run();
     return {};
   }

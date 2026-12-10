@@ -2,7 +2,7 @@
 
 import {
   BROADCAST_RETENTION_DAYS, DIGEST_HOUR, DIGEST_MAX_ITEMS, DIGEST_TIME_ZONE, DOC_RETENTION_DAYS, EVENT_RETENTION_DAYS,
-  THREAD_POST_CHARS, THREAD_PROMPT_CHARS
+  THREAD_POST_CHARS, THREAD_PROMPT_CHARS, TLDR_MAX_CHARS
 } from "./config";
 import { kvGet, kvSet, placeholders, recentAlertDocsSql } from "./db";
 import { DiscordError, postDiscord } from "./discord";
@@ -281,7 +281,7 @@ async function loadRows(db: D1Database, ids: string[]): Promise<DigestRow[]> {
   for (let i = 0; i < ids.length; i += 90) {
     const chunk = ids.slice(i, i + 90);
     const { results } = await db.prepare(
-      `SELECT id, source, title, url, substr(summary, 1, 300) AS summary, created_at,
+      `SELECT id, source, title, url, substr(summary, 1, ${TLDR_MAX_CHARS}) AS summary, created_at,
               CASE WHEN kind = 'edit' THEN content ELSE substr(content, 1, ?) END AS content
        FROM events WHERE id IN (${placeholders(chunk.length)})`
     ).bind(perItem + 1, ...chunk).all<DigestRow & { created_at: string }>();

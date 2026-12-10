@@ -1,6 +1,6 @@
 /** Corrections to sent alerts: Blizzard fixed a post, so the alert's text is fixed instead of re-announced. */
 
-import { EDIT_NOTE_CHARS } from "../config";
+import { EDIT_NOTE_CHARS, TLDR_MAX_CHARS } from "../config";
 import { type ChangedLine, isHeaderLine, normLine, updateFocus } from "./diff";
 import { dateHeading, titleDateMs } from "./forum";
 import { hasTableMarks, unmarkTables, withoutTableMarks } from "./markdown";
@@ -56,7 +56,7 @@ export function sanitizeVerdict(raw: unknown, input: CorrectionInput): Correctio
   for (const a of r.alerts as any[]) {
     if (!input.alerts.some(x => x.ref === a?.ref) || alerts.has(a.ref)) continue;
     const str = (v: unknown) => (typeof v === "string" ? v : "");
-    alerts.set(a.ref, { summary: clip(str(a.summary), 300), note: clip(str(a.edit_note).replace(/\s+/g, " ").trim(), EDIT_NOTE_CHARS) });
+    alerts.set(a.ref, { summary: clip(str(a.summary), TLDR_MAX_CHARS), note: clip(str(a.edit_note).replace(/\s+/g, " ").trim(), EDIT_NOTE_CHARS) });
   }
   return { corrected, deleted, newNotes, ignored, titleCorrected: !!input.newTitle && r.title_is_correction === true, alerts };
 }

@@ -144,5 +144,6 @@ export const ALERT_WATCH_PROBES_PER_RUN = 4;
 /** Edit notes gathered over this window go out as one edit. */
 export const EDIT_BATCH_MIN = 10;
 export const EDIT_NOTE_CHARS = 150;
+export const TLDR_MAX_CHARS = 360;   // the prompt asks for at most 300; room for a model running a little over
 /** Unusable model answers before a held correction is given up on. */
 export const CORRECTION_MAX_BAD_ANSWERS = 3;
