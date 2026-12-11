@@ -1933,7 +1933,10 @@ try {
   const digestMsgs = world.discord.slice(d0);
   assert.equal(digestMsgs.length, 1, "one digest message a day");
   const dm = digestMsgs[0];
-  assert.equal(dm.content, `${queued} updates today`);
+  // A thread (or posts of one video) is one update: the count is the entries shown, all of them here.
+  assert.ok(!dm.embeds[9].description.includes("…and "), "every entry is listed, none only counted");
+  assert.equal(dm.content, `${9 + dm.embeds[9].description.split("\n").length} updates today`);
+  assert.ok(Number(dm.content.split(" ")[0]) < queued, "earlier posts of one thread are counted once");
   assert.deepEqual(dm.allowed_mentions, { parse: [] });
   // 57 items: nine embeds (Blue Posts blue, news gold), then the rest as a list of linked titles.
   assert.equal(dm.embeds.length, 10);
@@ -2131,7 +2134,7 @@ try {
   assert.equal(world.geminiCalls.length, gem12j, "the retry reuses the day's thread TL;DR");
   assert.equal(world.discord.length, d0 + 1);
   const grouped = world.discord.at(-1);
-  assert.equal(grouped.content, "3 updates today", "the lone alert stays out");
+  assert.equal(grouped.content, "1 update today", "the thread is one update; the lone alert stays out");
   assert.equal(grouped.embeds[0].title, "Faction Balance · 3 posts");
   assert.equal(grouped.embeds[0].description,
     "> Faction Balance: 3 posts summed up.\n" +

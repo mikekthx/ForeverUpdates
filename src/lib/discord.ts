@@ -258,7 +258,6 @@ export function buildDigestMessage(rows: DigestRow[], opts: { extra?: number; th
   const now = opts.now ?? new Date();
   rows = rows.map(r => ({ ...r, summary: localTimes(r.summary ?? "", now), content: localTimes(r.content ?? "", now) }));
   const extra = Math.max(0, opts.extra ?? 0);
-  const count = rows.length + extra;
   const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
   // Each line without its heading, list or quote prefix, to run together into one paragraph.
   // (Prefix first, then trim: "> " is the empty quote line between two quotes, which trims to ">".)
@@ -323,6 +322,8 @@ export function buildDigestMessage(rows: DigestRow[], opts: { extra?: number; th
       head: `**[${linkText(it.title)}${suffix}](${linkUrl(it.url)})** · ${sourceName(it.news)}${links ? ` · ${links}` : ""}`
     };
   });
+  // A thread or posts merged by their video count as one update.
+  const count = items.length + extra;
   const boxes = items.length <= EMBEDS_PER_MESSAGE ? items.length : EMBEDS_PER_MESSAGE - 1;
   const closing = (more: number) => `…and ${more} more update${more === 1 ? "" : "s"}`;
   // The longest the closing line can be (with its "\n\n"), reserved in every limit whenever it may be needed.
@@ -391,7 +392,7 @@ export function buildDigestMessage(rows: DigestRow[], opts: { extra?: number; th
     used += cost;
     shown += it.n;
   }
-  return { payload: digestPayload(count, render(descs, shownBoxes, heads, count - shown)), shown };
+  return { payload: digestPayload(count, render(descs, shownBoxes, heads, count - shownBoxes - heads.length)), shown };
 }
 
 function digestPayload(count: number, embeds: Record<string, unknown>[]): Record<string, unknown> {

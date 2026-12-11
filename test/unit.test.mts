@@ -850,7 +850,7 @@ assert.ok(descs(dHeads).at(-1).includes("Opening sentence that is worth showing.
 const pod = "https://youtu.be/a_fLWei5KwE";
 const dPod = buildDigestMessage([{ ...blue(7, `${pod}\nEpisode 7.`, ""), title: "Podcast 7" }, { ...news(7, `${pod}\nJoin the hosts for a lore episode.\nPress play.`), summary: "" }]);
 fits(dPod.payload);
-assert.equal((dPod.payload as any).content, "2 updates today");
+assert.equal((dPod.payload as any).content, "1 update today", "one entry is one update");
 assert.equal((dPod.payload as any).embeds[0].title, "News 7 · 2 posts", "the merged entry says it is two posts");
 // A title as long as an embed allows is cut before the count, never the count.
 const longPod = buildDigestMessage([{ ...blue(7, `${pod}\nX.`, ""), title: "T".repeat(300) }, { ...news(7, `${pod}\nLonger text.`), title: "N".repeat(300), summary: "" }]);
@@ -862,7 +862,7 @@ assert.equal(dPod.shown, 2);
 const pod3 = buildDigestMessage([{ ...blue(10, `${pod}\nA.`, ""), title: "Pod A" }, { ...blue(11, `${pod}\nBe longer.`, ""), title: "Pod B" }, { ...news(12, `${pod}\nThe longest of the three.`), summary: "" }]);
 assert.deepEqual(descs(pod3), [`[▶ Video](${pod}) · [Forum post](https://us.forums.blizzard.com/en/wow/t/11/1) · [Forum post](https://us.forums.blizzard.com/en/wow/t/10/1)\nThe longest of the three.`]);
 assert.equal(pod3.shown, 3);
-// Titles only (stage 3): a merged entry counts both posts, so "…and N more" stays right.
+// Titles only (stage 3): a merged entry is one update, shown or counted in "…and N more".
 const podFlood = buildDigestMessage([{ ...blue(300, `${pod}\nX.`), title: "Pod C" }, { ...news(300, `${pod}\nY.`) }, ...flood], { extra: 7 });
 fits(podFlood.payload);
 assert.ok(descs(podFlood).at(-1).endsWith(`…and ${202 + 7 - podFlood.shown} more updates`));
@@ -912,7 +912,7 @@ const threadRows = [reply(1, "First."), blue(6, "Other topic."), reply(9, "", { 
 // The thread's one TL;DR (escaped, one line), then a link to each post.
 const dThread = buildDigestMessage(threadRows, { threadTldr: new Map([[threadKey(threadRows[0].url), "Both *posts*\nsummed up. Second sentence."]]) });
 fits(dThread.payload);
-assert.equal((dThread.payload as any).content, "3 updates today", "every post still counts");
+assert.equal((dThread.payload as any).content, "2 updates today", "a thread is one update");
 assert.deepEqual((dThread.payload as any).embeds.map((e: any) => [e.title, e.url]), [
   [`Thread 900 · 2 posts`, "https://us.forums.blizzard.com/en/wow/t/900/1"],
   [`Blue post 6`, "https://us.forums.blizzard.com/en/wow/t/6/1"]
@@ -925,7 +925,7 @@ assert.equal(dThread.shown, 3);
 // No thread TL;DR (the model failed): a line per post, its TL;DR or else its start.
 assert.equal(descs(buildDigestMessage(threadRows))[0],
   "> [#1](https://us.forums.blizzard.com/en/wow/t/900/1) First.\n> [#9 (edited)](https://us.forums.blizzard.com/en/wow/t/900/9) Added line.");
-// Titles only (stage 3): a shown thread counts all its posts, so "…and N more" stays right.
+// Titles only (stage 3): "…and N more" counts updates, a thread as one (5 posts shown as 1 update: the same 4 less on both sides).
 const threadFlood = [...Array.from({ length: 5 }, (_, i) => reply(i + 1, "x")), ...flood];
 const dThreadFlood = buildDigestMessage(threadFlood);
 fits(dThreadFlood.payload);
@@ -938,7 +938,8 @@ assert.deepEqual([(longThread.payload as any).embeds.length, longThread.shown], 
 // Ninety copies of one video (their links alone overflow an embed) beside a long article: still within limits.
 const copies = buildDigestMessage([...Array.from({ length: 90 }, (_, i) => blue(600 + i, `${pod}\nX.`)), news(999, essay)]);
 fits(copies.payload);
-assert.ok(descs(copies).at(-1).endsWith(`…and ${91 - copies.shown} more updates`));
+assert.ok(descs(copies).at(-1).endsWith("…and 2 more updates"), "ninety copies are one update");
+assert.equal((copies.payload as any).content, "2 updates today", "header and closing line agree");
 // A renamed article (same id, new slug): one item for both versions, never two embeds with one URL.
 const renamed = buildDigestMessage([news(5, "First."), { ...news(5, "Second."), id: "n5b", url: "https://news.blizzard.com/en-us/article/5/new-slug" }]);
 assert.deepEqual((renamed.payload as any).embeds.map((e: any) => [e.title, e.url]), [[`News 5 · 2 versions`, "https://news.blizzard.com/en-us/article/5"]]);
